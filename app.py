@@ -42,12 +42,13 @@ MODE_SELECT = "Ülke seçimi"
 # --------------------------------------------------------------------------- #
 
 @st.cache_data(show_spinner=False, max_entries=4)
-def analyse(files: tuple[tuple[str, bytes], ...]):
+def analyse(keys: tuple[tuple[str, int, str], ...], _files):
+    """keys yalnız önbellek anahtarıdır (ad, boyut, yükleme kimliği); dosya içeriği hiç kopyalanmaz."""
     frames, problems = [], []
-    for name, data in files:
-        df = read_scopus_csv(io.BytesIO(data))
+    for f in _files:
+        df = read_scopus_csv(f)
         if "Correspondence Address" not in df.columns:
-            problems.append(name)
+            problems.append(f.name)
             continue
         frames.append(df)
     papers, dropped = combine_exports(frames)
@@ -108,7 +109,8 @@ EXPORT_STEPS = """
    **Bibliographical information** gruplarını tümüyle işaretlemektir. **Save as preference** kutusunu
    işaretlerseniz bir dahaki sefere hazır gelir.
 4. **Truncate to optimize for Excel** düğmesini **kapalı** bırakın; açıkken uzun yazışma adreslerinin
-   sonundaki e-posta kesilebiliyor.
+   sonundaki e-posta kesilebiliyor. **Abstract**, **Include references** gibi alanlar analizde kullanılmaz;
+   işaretlemezseniz dosya çok küçülür.
 5. **Export** ile indirin, ardından **2. CSV'yi yükle ve analiz et** sekmesinde dosyayı yükleyin.
 
 Scopus tek seferde en fazla 20.000 kayıt dışa aktarır. Sonuç daha fazlaysa aşağıdaki yıl yıl
@@ -182,8 +184,10 @@ with tab_search:
         st.markdown(EXPORT_STEPS)
 
 with tab_analyse:
-    uploaded = st.file_uploader("Scopus CSV dosyalarını seçin ya da buraya sürükleyin",
-                                type=["csv"], accept_multiple_files=True)
+    uploaded = st.file_uploader(
+        "Scopus CSV dosyalarını seçin ya da buraya sürükleyin. Birden çok dosyayı aynı anda seçebilir "
+        "ya da sonradan ekleyebilirsiniz; hepsi birlikte analiz edilir.",
+        type=["csv"], accept_multiple_files=True)
 
     # --- Kenar çubuğu: filtreler ---
     st.sidebar.header("Filtreler")
@@ -194,7 +198,10 @@ with tab_analyse:
         st.stop()
 
     with st.spinner("Dosyalar işleniyor…"):
-        contacts, stats, problems = analyse(tuple((f.name, f.getvalue()) for f in uploaded))
+        contacts, stats, problems = analyse(tuple((f.name, f.size, f.file_id) for f in uploaded), uploaded)
+    if len(uploaded) > 1:
+        total_mb = sum(f.size for f in uploaded) / 1e6
+        st.caption(f"{len(uploaded)} dosya birlikte analiz edildi (toplam {total_mb:,.0f} MB).".replace(",", "."))
 
     for name in problems:
         st.error(f"{name}: 'Correspondence Address' sütunu yok. Scopus'tan dışa aktarırken "

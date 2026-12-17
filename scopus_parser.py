@@ -12,7 +12,6 @@ ad ve adresle listeye girer.
 from __future__ import annotations
 
 import difflib
-import io
 import re
 import unicodedata
 
@@ -612,20 +611,36 @@ def is_turkish(row) -> bool:
     return row["Ülke"] == TR_COUNTRY or domain.endswith(".tr")
 
 
+# Analizde kullanılan sütunlar; özet, kaynakça gibi büyük sütunlar hiç belleğe alınmaz.
+NEEDED_COLUMNS = {
+    "Authors", "Author full names", "Authors with affiliations", "Correspondence Address",
+    "Title", "Year", "DOI", "EID",
+}
+
+
 def read_scopus_csv(file) -> pd.DataFrame:
-    """Scopus CSV'sini okur; UTF-8 BOM'u ve eski Windows kodlamasını tanır."""
-    if hasattr(file, "read"):
-        data = file.read()
-    else:
-        with open(file, "rb") as fh:
-            data = fh.read()
-    for enc in ("utf-8-sig", "cp1252", "latin-1"):
-        try:
-            text = data.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    return pd.read_csv(io.StringIO(text), low_memory=False, on_bad_lines="skip", dtype=str)
+    """Scopus CSV'sini yalnız gerekli sütunlarla okur.
+
+    UTF-8 (BOM'lu ya da BOM'suz) ve eski Windows kodlamalarını tanır. Dosya bir yol ya da
+    okunabilir bir nesne (ör. Streamlit'in yüklenen dosyası) olabilir; içerik metne
+    dönüştürülüp kopyalanmaz, doğrudan pandas'a akıtılır.
+    """
+    opened = not hasattr(file, "read")
+    fh = open(file, "rb") if opened else file
+    try:
+        for enc in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                fh.seek(0)
+                return pd.read_csv(
+                    fh, encoding=enc, dtype=str, on_bad_lines="skip",
+                    usecols=lambda c: str(c).strip().lstrip("\ufeff") in NEEDED_COLUMNS,
+                )
+            except UnicodeDecodeError:
+                continue
+    finally:
+        if opened:
+            fh.close()
+    raise ValueError("CSV dosyası okunamadı")
 
 
 def combine_exports(frames: list[pd.DataFrame]) -> tuple[pd.DataFrame, int]:

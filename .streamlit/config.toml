@@ -1,0 +1,7 @@
+[server]
+# Dosya başına yükleme sınırı (MB). Scopus'un 20.000 kayıtlık tam CSV'si genelde 100-150 MB olur.
+# Okuma yalnız gerekli sütunlarla yapıldığı için bellek kullanımı dosya boyutunun çok altında kalır.
+maxUploadSize = 500
+
+[browser]
+gatherUsageStats = false
