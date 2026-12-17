@@ -1,0 +1,9 @@
+# Gizli bilgiler ve yerel dosyalar
+.env
+*.pem
+*.key
+api_key*.txt
+__pycache__/
+
+# Gerçek Scopus dışa aktarımları kişisel e-posta içerir; depoya konmaz
+scopus_export*.csv

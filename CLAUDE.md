@@ -106,6 +106,10 @@ python tests/test_query.py
 python -m doctest scopus_query.py
 ```
 
+API erişim testi: `python tools/elsevier_api_test.py` (anahtarı gizli sorar, 1 arama + 5 makale detayı
+isteği harcar; anahtar geçerli mi, FULL görünüm yetkisi var mı, sorumlu yazar e-postası geliyor mu, bunları
+söyler). Ağ gerektirmeyen parçaları `tests/test_api_tool.py` dener. Anahtar depoya yazılmaz (`.gitignore`).
+
 pytest kurulu değilse dosyalar doğrudan çalıştırılır (pytest ile de çalışır). Yerelde site:
 proje klasöründeyken `python -m streamlit run app.py` (config.toml'un okunması için çalışma klasörü
 proje klasörü olmalı).
