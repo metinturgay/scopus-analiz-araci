@@ -2,6 +2,7 @@
 
 Veriler uydurmadır; gerçek Scopus dışa aktarımlarındaki biçimleri taklit eder.
 """
+import io
 import os
 import sys
 
@@ -12,6 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from scopus_parser import (  # noqa: E402
     MATCH_CORR_ONLY, MATCH_EXACT, MATCH_PROBABLE, canonical_country, combine_exports,
     country_from_address, deduplicate, extract_contacts, is_turkish, parse_correspondence,
+    read_scopus_csv,
 )
 
 
@@ -167,6 +169,31 @@ def test_combine_exports_drops_same_paper():
     b = pd.DataFrame([{"EID": "y", "Title": "B"}, {"EID": "z", "Title": "C"}])
     df, dropped = combine_exports([a, b])
     assert len(df) == 3 and dropped == 1
+
+
+
+def test_combine_exports_falls_back_to_doi_when_eid_blank():
+    a = pd.DataFrame([{"EID": "2-s2.0-1", "DOI": "10.1/a", "Title": "A"}, {"EID": "", "DOI": "10.1/b", "Title": "B"}])
+    b = pd.DataFrame([{"EID": None, "DOI": "10.1/B", "Title": "B, with a corrected title"}])
+    df, dropped = combine_exports([a, b])
+    assert dropped == 1 and len(df) == 2
+
+
+def test_deduplicate_keeps_different_papers_with_same_title():
+    rows = [paper("Ma, J.", "Ma, Jun (2)", "Ma, Jun, U, Beijing, China",
+                  "J. Ma; U, Beijing, China; email: ma@u.example", title="Editorial", eid=f"e{i}")
+            for i in range(2)]
+    assert deduplicate(run(*rows)).iloc[0]["Makale Sayısı"] == 2
+
+
+def test_empty_csv_raises_value_error():
+    for data in (b"", b"\n\n"):
+        try:
+            read_scopus_csv(io.BytesIO(data))
+        except ValueError as exc:
+            assert "boş" in str(exc)
+        else:
+            raise AssertionError("ValueError bekleniyordu")
 
 
 if __name__ == "__main__":

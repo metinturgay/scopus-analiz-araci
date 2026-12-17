@@ -13,8 +13,9 @@ from scopus_parser import (
     deduplicate,
     extract_contacts,
     is_turkish,
-    sort_people,
+    paper_key,
     read_scopus_csv,
+    sort_people,
 )
 from scopus_query import (
     DOC_TYPES,
@@ -46,9 +47,14 @@ def analyse(keys: tuple[tuple[str, int, str], ...], _files):
     """keys yalnız önbellek anahtarıdır (ad, boyut, yükleme kimliği); dosya içeriği hiç kopyalanmaz."""
     frames, problems = [], []
     for f in _files:
-        df = read_scopus_csv(f)
+        try:
+            df = read_scopus_csv(f)
+        except ValueError as exc:  # boş dosya, CSV olmayan içerik
+            problems.append((f.name, f"Dosya okunamadı: {exc}."))
+            continue
         if "Correspondence Address" not in df.columns:
-            problems.append(f.name)
+            problems.append((f.name, "'Correspondence Address' sütunu yok. Scopus'tan dışa aktarırken "
+                                     "*Correspondence address* alanını işaretleyin."))
             continue
         frames.append(df)
     papers, dropped = combine_exports(frames)
@@ -56,7 +62,7 @@ def analyse(keys: tuple[tuple[str, int, str], ...], _files):
     stats = {
         "papers": len(papers),
         "duplicates": dropped,
-        "papers_with_email": int(contacts["EID"].replace("", pd.NA).fillna(contacts["Makale Başlığı"]).nunique()) if len(contacts) else 0,
+        "papers_with_email": int(paper_key(contacts, title="Makale Başlığı").nunique()) if len(contacts) else 0,
         "missing_author_cols": [c for c in ("Authors", "Author full names", "Authors with affiliations") if c not in papers.columns],
     }
     return contacts, stats, problems
@@ -203,9 +209,8 @@ with tab_analyse:
         total_mb = sum(f.size for f in uploaded) / 1e6
         st.caption(f"{len(uploaded)} dosya birlikte analiz edildi (toplam {total_mb:,.0f} MB).".replace(",", "."))
 
-    for name in problems:
-        st.error(f"{name}: 'Correspondence Address' sütunu yok. Scopus'tan dışa aktarırken "
-                 "*Correspondence address* alanını işaretleyin.")
+    for name, message in problems:
+        st.error(f"{name}: {message}")
     if stats["missing_author_cols"]:
         st.warning("Şu sütunlar dosyada yok: " + ", ".join(stats["missing_author_cols"]) +
                    ". E-postalar yine çıkarılır ama ad ve kurum bilgisi eksik kalabilir.")

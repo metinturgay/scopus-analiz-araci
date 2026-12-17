@@ -557,6 +557,27 @@ def extract_contacts(df: pd.DataFrame) -> pd.DataFrame:
     ])
 
 
+def _blank_to_na(col: pd.Series) -> pd.Series:
+    col = col.astype("string").str.strip()
+    return col.where(col.notna() & (col != ""), pd.NA)
+
+
+def paper_key(df: pd.DataFrame, eid: str = "EID", doi: str = "DOI", title: str = "Title") -> pd.Series:
+    """Makale kimliği: EID, yoksa DOI (küçük harf), o da yoksa sadeleştirilmiş başlık.
+
+    Satır satır yedeklenir; böylece EID'si boş ama DOI'si dolu kayıtlar da DOI ile eşleşir.
+    Hiçbiri yoksa <NA> döner.
+    """
+    key = pd.Series(pd.NA, index=df.index, dtype="string")
+    if eid in df.columns:
+        key = key.fillna("eid:" + _blank_to_na(df[eid]))
+    if doi in df.columns:
+        key = key.fillna("doi:" + _blank_to_na(df[doi]).str.lower())
+    if title in df.columns:
+        key = key.fillna("title:" + _blank_to_na(df[title]).map(_fold, na_action="ignore"))
+    return key
+
+
 def deduplicate(contacts: pd.DataFrame, max_titles: int = 5) -> pd.DataFrame:
     """Aynı e-posta adresini tek satırda toplar; makale sayısını ve başlıklarını ekler.
 
@@ -570,12 +591,13 @@ def deduplicate(contacts: pd.DataFrame, max_titles: int = 5) -> pd.DataFrame:
     df["_key"] = df["E-posta"].str.lower()
     df["_rank"] = df["Eşleşme"].map(_MATCH_RANK).fillna(3)
     df["_year"] = df["Yıl"].fillna(0)
+    df["_paper"] = paper_key(df, title="Makale Başlığı")
     df = df.sort_values(["_key", "_rank", "_year"], ascending=[True, True, False])
 
     rows = []
     for _, group in df.groupby("_key", sort=False):
         best = group.iloc[0]
-        papers = group.drop_duplicates(subset=["Makale Başlığı"]).sort_values("_year", ascending=False)
+        papers = group.drop_duplicates(subset=["_paper"]).sort_values("_year", ascending=False)
         latest = papers.iloc[0]
         titles = [f"{t} ({int(y)})" if y else t for t, y in zip(papers["Makale Başlığı"], papers["_year"]) if t]
         author_id = best["Scopus Yazar ID"] or next((x for x in group["Scopus Yazar ID"] if x), "")
@@ -637,6 +659,10 @@ def read_scopus_csv(file) -> pd.DataFrame:
                 )
             except UnicodeDecodeError:
                 continue
+            except pd.errors.EmptyDataError:
+                raise ValueError("dosya boş") from None
+            except pd.errors.ParserError as exc:
+                raise ValueError(f"CSV olarak okunamadı ({exc})") from None
     finally:
         if opened:
             fh.close()
@@ -649,14 +675,6 @@ def combine_exports(frames: list[pd.DataFrame]) -> tuple[pd.DataFrame, int]:
         return pd.DataFrame(), 0
     df = pd.concat(frames, ignore_index=True)
     before = len(df)
-    key = None
-    for col in ("EID", "DOI"):
-        if col in df.columns:
-            key = df[col].where(df[col].notna() & (df[col].astype(str).str.strip() != ""), None)
-            break
-    if key is None:
-        key = pd.Series([None] * len(df))
-    if "Title" in df.columns:
-        key = key.fillna(df["Title"].astype(str).map(_fold))
+    key = paper_key(df)
     df = df.loc[~key.duplicated() | key.isna()].reset_index(drop=True)
     return df, before - len(df)
