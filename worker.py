@@ -28,10 +28,13 @@ import pandas as pd
 
 PUBLIC_URL = os.environ.get("PARTNER_PUBLIC_URL", "https://ardek.selcuk.edu.tr/partner-bul")
 
+from author_enrich import enrich_authors
 from fulltext import (
-    RETRYABLE, SOURCE_SCOPUS, ST_BLOCKED, ST_OK, PoliteFetcher, author_ids, fulltext_contacts, lookup_open_access,
-    normalize_doi, previous_author_contacts, process_paper, reason_kind,
+    RETRYABLE, SOURCE_CORE, SOURCE_CROSS, SOURCE_FULLTEXT, SOURCE_ORCID, SOURCE_PMC, SOURCE_PREVIOUS, SOURCE_PUBMED,
+    SOURCE_SCOPUS, SOURCE_SPRINGER, SOURCE_UPLOAD, ST_BLOCKED, ST_OK, PoliteFetcher, author_ids, fulltext_contacts,
+    lookup_open_access, needs_reading, normalize_doi, previous_author_contacts, process_paper, reason_kind,
 )
+from sources import REAL_NET, add_metadata_emails, add_oa_layers, apply_core
 from cache import cached_lookup, open_cache
 from jobs import ACTIVE, jobs_dir, list_jobs, read_json, update_meta, write_json
 from mailer import MailNotConfigured, MAX_ATTACHMENT, build_message, send
@@ -94,11 +97,13 @@ def _read_inputs(job_dir: Path) -> tuple[pd.DataFrame, int, list[str]]:
 
 
 def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_open_access,
-                   progress=lambda text: None, cache=None, dois=None, known_ids=None) -> tuple[dict, dict]:
-    """Açık erişim sorgusu + tam metin okuma; ara sonuçlar diske yazılır, yeniden başlayınca sürer.
+                   progress=lambda text: None, cache=None, dois=None, known_ids=None, net=None,
+                   notes: list | None = None) -> tuple[dict, dict]:
+    """Açık erişim sorgusu (+ net verilirse PubMed üstverisi ve Springer) + tam metin okuma; ara sonuçlar diske
+    yazılır, yeniden başlayınca sürer.
 
     dois: sorgulanacak DOI'ler (ön süzgeçten geçenler); None ise tümü. known_ids: e-postası bilinen yazar
-    kimlikleri (okuma sırası için)."""
+    kimlikleri (okuma sırası için). notes: katmanların kullanıcıya notları buraya eklenir."""
     if dois is None:
         dois = list(dict.fromkeys(d for d in papers["DOI"].map(normalize_doi) if d)) if "DOI" in papers.columns else []
     oa = read_json(job_dir / "oa.json")
@@ -109,11 +114,15 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
             pct = 100 * done // max(1, total)
             progress(f"Açık erişim sorgusu: {_fmt(done)}/{_fmt(total)} DOI (%{pct}, {label})")
         oa = cached_lookup(dois, lookup, cache, progress=oa_progress)
+        if net is not None:  # kapalı makaleler dahil PubMed üstverisi; anahtar varsa Springer XML
+            layer_notes = add_oa_layers(oa, net, cache, progress=oa_progress, check=check_stop)
+            if notes is not None:
+                notes.extend(layer_notes)
         write_json(job_dir / "oa.json", oa)
     results = read_json(job_dir / "results.json", {})
     if cache is not None:  # daha önce (başka işte ya da başka kullanıcıda) okunmuş makaleler yeniden okunmaz
         cache.put_results(results.values())  # yarıda kalıp sürdürülen işin okudukları da saklanır
-        results.update(cache.get_results([d for d in dois if d in oa and oa[d]["is_oa"] and d not in results]))
+        results.update(cache.get_results([d for d in dois if needs_reading(oa.get(d)) and d not in results]))
 
     def run(todo: list[str], label: str) -> None:
         if not todo:
@@ -141,7 +150,7 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
         finally:
             pool.shutdown(wait=not _stop.is_set(), cancel_futures=True)
 
-    pending = [d for d in dois if d in oa and oa[d]["is_oa"] and d not in results]
+    pending = [d for d in dois if needs_reading(oa.get(d)) and d not in results]
     run(prioritize(pending, oa, paper_scores(papers, normalize_doi, known_ids)), "Tam metin")
     retry = [d for d, r in results.items() if r["status"] == ST_BLOCKED and reason_kind(r["note"]) in RETRYABLE
              and not r.get("retried")]
@@ -159,8 +168,17 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
 BLOCKED_COLUMNS = ["E-postasız Yazar", "Neden", "Bağlantı", "Yıl", "Makale", "DOI", "Ayrıntı"]
 
 
-def blocked_table(papers: pd.DataFrame, results: dict, known_ids=None) -> pd.DataFrame:
-    """Okunamayan makaleler, en çok yeni adres verebilecekler (e-postası bilinmeyen yazar sayısı) önce."""
+def blocked_table(papers: pd.DataFrame, results: dict, known_ids=None, f: dict | None = None) -> pd.DataFrame:
+    """Okunamayan makaleler, en çok yeni adres verebilecekler (e-postası bilinmeyen yazar sayısı) önce.
+
+    f verilirse (tüm katmanlardan sonra, güncel known_ids ile) hedef ülkelerde e-postası bilinmeyen yazarı
+    kalmamış makaleler listeden çıkarılır: elle açmaya değmez."""
+    if f is not None:
+        blocked = {r["doi"] for r in results.values() if r["status"] == ST_BLOCKED}
+        if blocked and "DOI" in papers.columns:
+            subset = papers.loc[papers["DOI"].map(normalize_doi).isin(blocked)]
+            keep = set(eligible_dois(subset, f, normalize_doi, known_ids)[0])
+            results = {d: r for d, r in results.items() if r["status"] != ST_BLOCKED or d in keep}
     blank = pd.Series("", index=papers.index)
     info = {normalize_doi(d): (t, y) for d, t, y in zip(
         papers.get("DOI", blank), papers.get("Title", blank).fillna(""), papers.get("Year", blank).fillna(""))}
@@ -185,9 +203,30 @@ def _filters_text(f: dict) -> str:
     return where + "; " + ", ".join(extra)
 
 
-def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env") -> tuple[bytes, str, str]:
-    """İşi yapar. Dönüş: (Excel, e-posta konusu, e-posta metni)."""
+# Sonuç postasındaki kaynak dökümünün sırası (Kaynak sütunu değerleri)
+SOURCE_ORDER = (SOURCE_PREVIOUS, SOURCE_PUBMED, SOURCE_PMC, SOURCE_SPRINGER, SOURCE_FULLTEXT, SOURCE_CORE,
+                SOURCE_UPLOAD, SOURCE_ORCID, SOURCE_CROSS)
+
+
+def source_breakdown(rows: pd.DataFrame) -> str:
+    """Kaynak başına Scopus'a eklenen farklı adres sayısı (bir adres ilk geldiği kaynağa yazılır)."""
+    if rows is None or not len(rows) or "Kaynak" not in rows.columns:
+        return ""
+    rows = rows.assign(_e=rows["E-posta"].astype(str).str.lower(),
+                       _o=rows["Kaynak"].map({s: i for i, s in enumerate(SOURCE_ORDER)}).fillna(len(SOURCE_ORDER)))
+    first = rows.sort_values("_o", kind="stable").drop_duplicates("_e")
+    counts = first["Kaynak"].value_counts()
+    order = [s for s in SOURCE_ORDER if s in counts] + [s for s in counts.index if s not in SOURCE_ORDER]
+    return "; ".join(f"{s}: {_fmt(counts[s])}" for s in order)
+
+
+def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env", net="auto") -> tuple[bytes, str, str]:
+    """İşi yapar. Dönüş: (Excel, e-posta konusu, e-posta metni).
+
+    net: resmî API katmanlarının ağı (PubMed üstverisi, Springer, CORE, ORCID, yazarın diğer yayınları).
+    "auto": gerçek açık erişim sorgusuyla gerçek ağ; sahte `lookup` verilen testlerde katmanlar kapalı (None)."""
     started = time.monotonic()
+    net = (REAL_NET if lookup is lookup_open_access else None) if net == "auto" else net
     meta = read_json(job_dir / "meta.json")
     f = dict(meta["filters"], selected=set(meta["filters"]["selected"]))
     def progress(text: str) -> None:
@@ -226,28 +265,67 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env")
                 lines.append(f"Ön süzgeç: {_fmt(sum(skipped.values()))} makale açık erişim sorgusuna ve tam metin "
                              "okumaya gönderilmedi (" + "; ".join(f"{k}: {_fmt(v)}" for k, v in skipped.items())
                              + ")")
-        oa, results = read_fulltexts(job_dir, papers, fetcher, lookup, progress, cache, todo, known_ids)
+        notes: list[str] = []
+        oa, results = read_fulltexts(job_dir, papers, fetcher, lookup, progress, cache, todo, known_ids, net, notes)
         dropped_hosts = getattr(fetcher, "given_up_hosts", dict)()
+        if net is not None:  # CORE: otomatik okunamayan açık makaleler (yalnız hedef yazarı olanlar, kota için)
+            blocked_now = {d for d, r in results.items() if r["status"] == ST_BLOCKED}
+            if blocked_now:
+                subset = papers.loc[papers["DOI"].map(normalize_doi).isin(blocked_now)]
+                core_todo = eligible_dois(subset, f, normalize_doi, known_ids)[0]
+                changed, note = apply_core(results, core_todo, net, check=check_stop, progress=lambda d, t: progress(
+                    f"CORE tam metni: {_fmt(d)}/{_fmt(t)} makale"))
+                notes += [note] if note else []
+                if changed:
+                    if cache is not None:
+                        cache.put_results(changed)
+                    write_json(job_dir / "results.json", results)
+            add_metadata_emails(results, oa)  # PubMed adresleri PDF/PMC sonuçlarına ve engellenenlere de
         progress("Liste hazırlanıyor")
         listed = pd.concat([contacts, previous], ignore_index=True) if len(previous) else contacts
         extra = fulltext_contacts(papers, results, listed)
+        known.update(known_author_emails(extra))
+        enriched = contacts.iloc[0:0]
+        if net is not None and meta.get("enrich_authors", True):
+            progress("Yazar odaklı arama (ORCID, yazarın diğer açık yayınları)")
+            so_far = pd.concat([x for x in (listed, extra) if len(x)] or [listed], ignore_index=True)
+            enriched, stats = enrich_authors(papers, f, frozenset(known), so_far, net, cache, progress, check_stop)
+            known.update({str(i): "" for i in enriched.get("Scopus Yazar ID", pd.Series(dtype=str)) if i})
+            lines.append(f"Yazar odaklı arama: e-postası bilinmeyen hedef yazar {_fmt(stats['hedef'])}; ORCID'den "
+                         f"bulunan {_fmt(stats['orcid'])}, diğer açık yayınlarından bulunan {_fmt(stats['cross'])}")
+            notes += [stats["not"]] if stats["not"] else []
+        extra = pd.concat([x for x in (extra, enriched) if len(x)] or [extra], ignore_index=True)
         combined = pd.concat([x for x in (contacts.assign(Kaynak=SOURCE_SCOPUS), previous, extra) if len(x)]
                              or [contacts.assign(Kaynak=SOURCE_SCOPUS)], ignore_index=True)
-        blocked = blocked_table(papers, results, known_ids)
+        n_blocked_all = sum(1 for r in results.values() if r["status"] == ST_BLOCKED)
+        blocked = blocked_table(papers, results, frozenset(known), f)
         authors = author_table(papers, set(blocked["DOI"]), normalize_doi)
         n_oa = sum(1 for v in oa.values() if v["is_oa"])
-        n_ok = sum(1 for r in results.values() if r["status"] == ST_OK)
+        n_ok = sum(1 for d, r in results.items() if r["status"] == ST_OK and (oa.get(d) or {}).get("is_oa"))
+        n_closed_meta = sum(1 for d, r in results.items() if r["status"] == ST_OK and not (oa.get(d) or {}).get("is_oa"))
         n_cached = sum(1 for r in results.values() if r.get("cached"))
         lines += [f"Açık erişimli makale: {_fmt(n_oa)}; tam metni okunan: {_fmt(n_ok)}; "
-                  f"otomatik okunamayan: {_fmt(len(blocked))}"
-                  + (f" (daha önce okunmuş {_fmt(n_cached)} makale önbellekten geldi)" if n_cached else ""),
-                  f"Tam metinden gelen yeni e-posta: {_fmt(extra['E-posta'].str.lower().nunique())}"]
+                  f"otomatik okunamayan: {_fmt(n_blocked_all)}"
+                  + (f" (daha önce okunmuş {_fmt(n_cached)} makale önbellekten geldi)" if n_cached else "")]
+        if n_closed_meta:
+            lines.append(f"Kapalı erişimli makalenin PubMed üstverisinden adres alındı (makale indirilmedi): "
+                         f"{_fmt(n_closed_meta)}")
+        lines.append(f"Tam metinden gelen yeni e-posta: {_fmt(extra['E-posta'].str.lower().nunique())}")
+        breakdown = source_breakdown(pd.concat([x for x in (previous, extra) if len(x)] or [extra],
+                                               ignore_index=True))
+        if breakdown:
+            lines.append("Kaynaklara göre yeni e-posta: " + breakdown)
+        if n_blocked_all > len(blocked):
+            lines.append(f"'Okunamayan Makaleler' sayfasına alınmayan makale: {_fmt(n_blocked_all - len(blocked))} "
+                         "(hedef ülkelerdeki tüm yazarlarının adresi başka yoldan bulundu)")
+        lines += notes
         if dropped_hosts:
             lines.append("Sürekli engellediği için erken bırakılan siteler (kalan makaleleri 'Okunamayan "
                          "Makaleler' sayfasında): " + ", ".join(
                              f"{h} ({t} denemede {ok} başarılı)" for h, (t, ok) in sorted(dropped_hosts.items())))
 
     if cache is not None:  # güvenilir eşleşmeler (CSV + tam metinde yazara bağlanan) sonraki işler için
+        # (ORCID / diğer yayın satırları enrich_authors içinde yazıldı; önbellekten gelenler yeniden yazılmaz)
         try:
             cache.put_author_emails(known_author_emails(pd.concat([contacts, extra], ignore_index=True)))
         except Exception:  # noqa: BLE001 - önbellek yazılamazsa sonuç yine gider
@@ -339,7 +417,7 @@ def _on_sigterm(signum, frame):  # noqa: ARG001
     _stop_timer.start()
 
 
-def process(job_dir: Path, fetcher=None, lookup=lookup_open_access, sender=send, cache="env") -> str:
+def process(job_dir: Path, fetcher=None, lookup=lookup_open_access, sender=send, cache="env", net="auto") -> str:
     """Bir işi baştan sona yürütür; klasörü siler. Dönüş: 'done' ya da 'failed'."""
     global _current_job, _released
     _current_job, _released = job_dir, False
@@ -350,7 +428,7 @@ def process(job_dir: Path, fetcher=None, lookup=lookup_open_access, sender=send,
     try:
         if attempts > MAX_ATTEMPTS:
             raise RuntimeError("iş birkaç kez yarıda kaldı (büyük olasılıkla bellek yetmedi)")
-        data, subject, body = run_job(job_dir, fetcher, lookup, cache)
+        data, subject, body = run_job(job_dir, fetcher, lookup, cache, net)
         name = f"uluslararasi_partnerler_{meta['created'][:10]}.xlsx"
         msg = build_message(meta["email"], subject, body, (name, data))
         check_stop()  # gönderimden önce son denetim: yarım gönderim olmasın
@@ -472,6 +550,8 @@ def main(argv=None) -> int:
     parser.add_argument("--once", action="store_true", help="sıradaki işleri bitirince çık")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", stream=sys.stdout)
+    # Bozuk başlık gönderen yayıncılar için urllib3'ün yığın dökümlü uyarıları (istek yine sürer) günlüğü doldurmasın
+    logging.getLogger("urllib3").setLevel(logging.ERROR)
     root = jobs_dir()
     if root is None:
         print("PARTNER_JOBS_DIR tanımlı değil", file=sys.stderr)

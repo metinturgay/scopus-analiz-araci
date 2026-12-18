@@ -59,7 +59,7 @@ def list_jobs(root: Path) -> list[dict]:
     return sorted(out, key=lambda m: m["created"])
 
 
-def create_job(root: Path, files, email: str, filters: dict, fulltext: bool) -> dict:
+def create_job(root: Path, files, email: str, filters: dict, fulltext: bool, enrich_authors: bool = True) -> dict:
     """files: (ad, okunabilir nesne) çiftleri. Sınır aşılırsa ValueError."""
     email = email.strip()
     if not valid_recipient(email):
@@ -85,6 +85,7 @@ def create_job(root: Path, files, email: str, filters: dict, fulltext: bool) -> 
         meta = {
             "id": job_id, "email": email, "created": now.isoformat(timespec="seconds"), "status": "queued",
             "fulltext": bool(fulltext), "files": names,
+            "enrich_authors": bool(fulltext and enrich_authors),  # eski işlerde yok: işçi True sayar
             "filters": {"mode": filters["mode"], "selected": sorted(filters["selected"]),
                         "one_row": bool(filters["one_row"]), "keep_corr_only": bool(filters["keep_corr_only"])},
             "progress": "Sırada",

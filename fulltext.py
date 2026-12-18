@@ -4,8 +4,9 @@ Streamlit'e bağımlı değildir. Akış:
   1. lookup_open_access  OpenAlex'ten DOI başına açık erişim durumu, lisans ve tam metin bağlantıları;
                          ardından PubMed Central'daki makalelerin JATS XML'i NCBI'nin resmî API'lerinden
                          toplu alınır (200 DOI / 25 makale tek istek, saniyede en çok 3 istek)
-  2. process_paper       yalnız açık erişimli makale için: PMC'den gelen e-postalar varsa onlar;
-                         yoksa PDF -> (PDF bağlantısı yoksa) dergi sayfası. Siteler kibarca gezilir:
+  2. process_paper       açık erişimli makale için: PMC'den (ya da Springer API'sinden) gelen e-postalar
+                         varsa onlar; yoksa PDF -> (PDF bağlantısı yoksa) dergi sayfası. Kapalı makalede
+                         yalnız PubMed üstverisindeki adresler (sources.py; hiçbir şey indirilmez). Siteler kibarca gezilir:
                          aynı siteye tek istek, en az 1 sn ara, robots.txt ve Crawl-delay'e uyulur.
                          Engellenirse (403, robots.txt, bot doğrulama sayfası) aşmaya çalışmaz;
                          makale "tarayıcıda açın" olarak işaretlenir ve kullanıcı PDF'i kendisi yükler.
@@ -99,6 +100,13 @@ SOURCE_UPLOAD = "Yüklenen PDF"
 
 SOURCE_PMC = "PubMed Central XML"
 SOURCE_PREVIOUS = "Önceki makaleden (Scopus Yazar ID)"  # ortak önbellek: ağ isteği yok
+SOURCE_PUBMED = "PubMed üstverisi"           # sources.py: PubMed kayıt üstverisindeki adres (kapalı makalede de)
+SOURCE_SPRINGER = "Springer OpenAccess XML"   # sources.py: SPRINGER_API_KEY varsa
+SOURCE_CORE = "CORE tam metni"                # sources.py: CORE_API_KEY varsa, otomatik okunamayan açık makale
+SOURCE_ORCID = "ORCID"                        # author_enrich.py: yazarın herkese açık ORCID e-postası
+SOURCE_CROSS = "Yazarın diğer açık yayını (PMC/PubMed)"  # author_enrich.py
+# fulltext_contacts'ta Kaynak sütununa olduğu gibi geçen sonuç kaynakları (diğerleri "Makale tam metni")
+ROW_SOURCES = (SOURCE_UPLOAD, SOURCE_PMC, SOURCE_PUBMED, SOURCE_SPRINGER, SOURCE_CORE)
 ST_OK = "Okundu"
 ST_BLOCKED = "Tarayıcıda açın"
 ST_CLOSED = "Kapalı erişim"
@@ -252,8 +260,9 @@ def _oa_info(work: dict) -> dict:
 
 
 def pmc_ids_for(dois, get_json=_get_json, batch: int = 200, pause: float | None = None, progress=None,
-                failed: set | None = None) -> dict[str, str]:
-    """DOI -> PMCID (NCBI ID dönüştürücü; 200 DOI tek istek). İsteği başarısız olan DOI'ler `failed`'a eklenir.
+                failed: set | None = None, pmids: dict | None = None) -> dict[str, str]:
+    """DOI -> PMCID (NCBI ID dönüştürücü; 200 DOI tek istek). İsteği başarısız olan DOI'ler `failed`'a eklenir;
+    `pmids` verilirse yanıttaki PubMed kimlikleri (DOI -> PMID) ona yazılır.
     pause None: NCBI sınırına göre (anahtarsız 0,4 sn, NCBI_API_KEY ile 0,12 sn)."""
     pause = ncbi_interval() if pause is None else pause
     out: dict[str, str] = {}
@@ -270,6 +279,8 @@ def pmc_ids_for(dois, get_json=_get_json, batch: int = 200, pause: float | None 
             doi, pmcid = normalize_doi(rec.get("doi") or rec.get("requested-id")), rec.get("pmcid") or ""
             if doi and pmcid.startswith("PMC"):
                 out[doi] = pmcid
+            if doi and pmids is not None and str(rec.get("pmid") or "").isdigit():
+                pmids[doi] = str(rec["pmid"])
         if progress:
             progress(min(i + batch, len(dois)), len(dois))
         if pause:
@@ -329,17 +340,23 @@ def fetch_pmc_emails(pmcids, get_bytes=_get_bytes, batch: int = 100, pause: floa
     return out
 
 
+OA_SELECT = "doi,ids,open_access,best_oa_location,locations,primary_location"
+
+
 def _openalex_batch(part: list[str], get_json) -> list[dict]:
-    """Bir OpenAlex partisi. URL çok uzun (400/414) derse ikiye bölünüp yeniden denenir."""
-    q = _openalex_query({"filter": "doi:" + "|".join(part), "per-page": str(max(len(part), 1)),
-                         "select": "doi,ids,open_access,best_oa_location,locations,primary_location"})
+    return _openalex_batch_select(part, get_json, OA_SELECT)
+
+
+def _openalex_batch_select(part: list[str], get_json, select: str) -> list[dict]:
+    """Bir OpenAlex DOI partisi (`select` alanlarıyla). URL çok uzun (400/414) derse ikiye bölünüp yeniden denenir."""
+    q = _openalex_query({"filter": "doi:" + "|".join(part), "per-page": str(max(len(part), 1)), "select": select})
     try:
         return get_json(f"{OPENALEX}?{urllib.parse.urlencode(q)}").get("results", [])
     except urllib.error.HTTPError as exc:
         if exc.code not in (400, 414) or len(part) <= OPENALEX_MIN_BATCH:
             raise
     half = (len(part) + 1) // 2
-    return _openalex_batch(part[:half], get_json) + _openalex_batch(part[half:], get_json)
+    return _openalex_batch_select(part[:half], get_json, select) + _openalex_batch_select(part[half:], get_json, select)
 
 
 def lookup_open_access(dois, get_json=_get_json, batch: int = OPENALEX_BATCH, pause: float | None = None,
@@ -362,6 +379,7 @@ def lookup_open_access(dois, get_json=_get_json, batch: int = OPENALEX_BATCH, pa
         return out
     limiter = RateLimiter(1 / OPENALEX_RATE if pause is None else pause)
     pmc_failed: set = set()
+    pmc_pmids: dict[str, str] = {}
     pmc_progress = {"done": 0, "total": 0}
 
     def openalex(part):
@@ -370,7 +388,7 @@ def lookup_open_access(dois, get_json=_get_json, batch: int = OPENALEX_BATCH, pa
 
     pool = ThreadPoolExecutor(max_workers=max(1, workers) + 1, thread_name_prefix="acik-erisim")
     try:
-        idconv = pool.submit(pmc_ids_for, clean, get_json, failed=pmc_failed,
+        idconv = pool.submit(pmc_ids_for, clean, get_json, failed=pmc_failed, pmids=pmc_pmids,
                              progress=lambda d, t: pmc_progress.update(done=d, total=t)) if pmc else None
         parts = {pool.submit(openalex, clean[i:i + batch]): clean[i:i + batch] for i in range(0, len(clean), batch)}
         pending, done = set(parts), 0
@@ -408,6 +426,9 @@ def lookup_open_access(dois, get_json=_get_json, batch: int = OPENALEX_BATCH, pa
                                     "landing": "", "pmcid": "", "pmid": ""})
         info["pmcid"] = pmcid
         info["is_oa"] = True  # PMC'deki makale herkese açıktır
+    for doi, pmid in pmc_pmids.items():  # OpenAlex'te PMID'i olmayan makale (PubMed üstverisi katmanı için)
+        if doi in out and not out[doi].get("pmid"):
+            out[doi]["pmid"] = pmid
     by_pmc = {info["pmcid"]: info for info in out.values() if info.get("pmcid")}
     for pmcid, emails in fetch_pmc_emails(by_pmc, get_bytes, progress=step("PubMed Central XML")).items():
         by_pmc[pmcid]["pmc_emails"] = emails
@@ -863,6 +884,12 @@ def browser_link(doi: str, info: dict | None) -> str:
     return f"https://doi.org/{doi}" if doi else ""
 
 
+def needs_reading(info: dict | None) -> bool:
+    """İşlenecek makale: açık erişimli ya da (kapalı olsa da) PubMed üstverisinde yazar e-postası olan.
+    Kapalı makalede hiçbir şey indirilmez; process_paper yalnız üstverideki adresleri döndürür."""
+    return bool(info) and bool(info.get("is_oa") or info.get("pubmed_emails"))
+
+
 def process_paper(doi: str, info: dict | None, fetcher) -> dict:
     """Bir makalenin tam metnini dener. Dönüş: status, source, emails [(e-posta, ipucu)], note, link."""
     result = {"doi": doi, "status": "", "source": "", "emails": [], "note": "", "link": browser_link(doi, info)}
@@ -873,12 +900,18 @@ def process_paper(doi: str, info: dict | None, fetcher) -> dict:
         result["status"] = ST_UNKNOWN
         return result
     if not info["is_oa"]:
-        result["status"] = ST_CLOSED
+        if info.get("pubmed_emails"):  # kapalı makale: yalnız PubMed kayıt üstverisi (indirme yok)
+            result.update(status=ST_OK, source=SOURCE_PUBMED, emails=[tuple(x) for x in info["pubmed_emails"]])
+        else:
+            result["status"] = ST_CLOSED
         return result
 
     notes = []
     if info.get("pmc_emails"):
         result.update(status=ST_OK, source=SOURCE_PMC, emails=[tuple(x) for x in info["pmc_emails"]])
+        return result
+    if info.get("springer_emails"):
+        result.update(status=ST_OK, source=SOURCE_SPRINGER, emails=[tuple(x) for x in info["springer_emails"]])
         return result
 
     def open_url(u):
@@ -918,6 +951,9 @@ def process_paper(doi: str, info: dict | None, fetcher) -> dict:
     if "pmc_emails" in info:  # PMC'den okundu ama e-posta yok; başka kaynak da yoksa sonuç budur
         result.update(status=ST_OK, source=SOURCE_PMC, emails=[])
         return result
+    if info.get("springer_emails") == []:  # Springer XML'i okundu, e-posta yok
+        result.update(status=ST_OK, source=SOURCE_SPRINGER, emails=[])
+        return result
     result["status"] = ST_BLOCKED
     result["note"] = "; ".join(notes) or "tam metin bağlantısı yok"
     return result
@@ -952,12 +988,13 @@ def author_ids(papers: pd.DataFrame) -> set[str]:
     return {i for ids in papers["Author full names"].fillna("").astype(str).str.findall(_ID_IN_NAMES) for i in ids}
 
 
-def previous_author_contacts(papers: pd.DataFrame, emails_by_id: dict[str, str], known: pd.DataFrame) -> pd.DataFrame:
-    """Ortak önbellekte e-postası bilinen yazar kimliklerinden kişi satırları (ağ isteği yok).
+def previous_author_contacts(papers: pd.DataFrame, emails_by_id: dict, known: pd.DataFrame) -> pd.DataFrame:
+    """E-postası bilinen yazar kimliklerinden kişi satırları.
 
-    emails_by_id: FulltextCache.get_author_emails çıktısı. Kimlik bir makalenin yazar listesinde geçiyorsa o makale
-    için satır üretilir (Eşleşme = MATCH_PREVIOUS, Kaynak = SOURCE_PREVIOUS); `known`'da o makale için zaten
-    olan adres eklenmez. Ülke ve kurum, tam metin satırlarındaki gibi yazarın bu makaledeki kurumundan alınır.
+    emails_by_id: kimlik -> e-posta (FulltextCache.get_author_emails çıktısı; Eşleşme = MATCH_PREVIOUS,
+    Kaynak = SOURCE_PREVIOUS) ya da kimlik -> (e-posta, Eşleşme, Kaynak) (author_enrich: ORCID, yazarın diğer
+    yayınları). Kimlik bir makalenin yazar listesinde geçiyorsa o makale için satır üretilir; `known`'da o makale
+    için zaten olan adres eklenmez. Ülke ve kurum, tam metin satırlarındaki gibi yazarın bu makaledeki kurumundan.
     """
     columns = list(known.columns) + (["Kaynak"] if "Kaynak" not in known.columns else [])
     if not emails_by_id or "DOI" not in papers.columns or "Author full names" not in papers.columns:
@@ -972,7 +1009,8 @@ def previous_author_contacts(papers: pd.DataFrame, emails_by_id: dict[str, str],
     for row in rows.to_dict("records"):
         doi = normalize_doi(row.get("DOI"))
         for a in parse_authors(row):
-            email = emails_by_id.get(a["author_id"])
+            value = emails_by_id.get(a["author_id"])
+            email, match, source = value if isinstance(value, tuple) else (value, MATCH_PREVIOUS, SOURCE_PREVIOUS)
             if not email or email in seen.get(doi, set()):
                 continue
             seen.setdefault(doi, set()).add(email)
@@ -985,12 +1023,12 @@ def previous_author_contacts(papers: pd.DataFrame, emails_by_id: dict[str, str],
                 "Ülke": canonical_country(a["country"]) or country_from_email(email) or a["country"],
                 "Kurum": a["affiliation"],
                 "Scopus Yazar ID": a["author_id"],
-                "Eşleşme": MATCH_PREVIOUS,
+                "Eşleşme": match,
                 "Makale Başlığı": _clean(row.get("Title")),
                 "Yıl": _year(row.get("Year")),
                 "DOI": _clean(row.get("DOI")),
                 "EID": _clean(row.get("EID")),
-                "Kaynak": SOURCE_PREVIOUS,
+                "Kaynak": source,
             })
     return pd.DataFrame(records, columns=columns)
 
@@ -1045,6 +1083,6 @@ def fulltext_contacts(papers: pd.DataFrame, results: dict[str, dict], known: pd.
                 "Yıl": _year(row.get("Year")),
                 "DOI": _clean(row.get("DOI")),
                 "EID": _clean(row.get("EID")),
-                "Kaynak": SOURCE_UPLOAD if res.get("source") == SOURCE_UPLOAD else SOURCE_FULLTEXT,
+                "Kaynak": res.get("source") if res.get("source") in ROW_SOURCES else SOURCE_FULLTEXT,
             })
     return pd.DataFrame(records, columns=columns)

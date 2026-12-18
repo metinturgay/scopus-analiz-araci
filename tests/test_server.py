@@ -125,7 +125,7 @@ def test_process_sends_excel_with_fulltext_and_cleans_up():
         sheets = pd.read_excel(io.BytesIO(att.get_content()), sheet_name=None)
         assert set(sheets) == {"Kişiler", "Ülke Özeti", "Okunamayan Makaleler", "_yazarlar"}
         people = sheets["Kişiler"].set_index("E-posta")
-        assert people.loc["fjgarcia@ual.es", "Kaynak"] == "Makale tam metni"
+        assert people.loc["fjgarcia@ual.es", "Kaynak"] == "PubMed Central XML"   # kaynak katmanı ayrı görünür
         assert people.loc["fjgarcia@ual.es", "Ülke"] == "Spain"
         assert sheets["Okunamayan Makaleler"]["DOI"].tolist() == ["10.1000/abc.3"]
     finally:
@@ -485,6 +485,67 @@ def test_known_author_ids_from_cache_give_addresses_without_network():
         # bu işin güvenilir eşleşmeleri de saklandı (Scopus "Kesin" + tam metinde yazara bağlanan)
         assert store.get_author_emails(["1", "2", "3", "4"]) == {
             "1": "fjgarcia@ual.es", "2": "j.smith@leeds.ac.uk", "3": "akaya@selcuk.edu.tr", "4": "klee@snu.ac.kr"}
+    finally:
+        shutil.rmtree(root)
+
+
+class MetaNet:
+    """Sahte resmî API ağı: PubMed üstverisi (efetch db=pubmed); başka her istek test hatasıdır."""
+    XML = (b"<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>333</PMID><Article><AuthorList>"
+           b"<Author><LastName>Park</LastName><ForeName>Jin</ForeName><AffiliationInfo><Affiliation>Seoul, "
+           b"South Korea. Electronic address: jin.park@snu.ac.kr</Affiliation></AffiliationInfo></Author>"
+           b"</AuthorList></Article></MedlineCitation></PubmedArticle></PubmedArticleSet>")
+
+    def __init__(self):
+        self.calls = []
+
+    def get_json(self, url, headers=None, timeout=60):
+        raise AssertionError(f"beklenmeyen istek: {url}")
+
+    def get_bytes(self, url, data=None, headers=None, timeout=90):
+        self.calls.append(data)
+        assert b"db=pubmed" in data
+        return self.XML
+
+
+def test_metadata_layers_fill_blocked_paper_and_shrink_blocked_list():
+    """Okunamayan abc.3'teki e-postasız Park'ın adresi PubMed kaydından gelir: makale elle açma listesinden düşer."""
+    for k in ("SPRINGER_API_KEY", "CORE_API_KEY"):
+        os.environ.pop(k, None)
+    oa = {d: dict(v, pmid={"10.1000/abc.2": "222", "10.1000/abc.3": "333"}.get(d, "")) for d, v in OA.items()}
+    root = _new_root()
+    try:
+        meta = _job(root)
+        assert read_json(root / meta["id"] / "meta.json")["enrich_authors"] is True
+        outbox, net = Outbox(), MetaNet()
+        assert worker.process(root / meta["id"], fetcher=FakeFetcher(), lookup=lambda d, **k: oa, sender=outbox,
+                              net=net) == "done"
+        assert len(net.calls) == 1                                    # tek PubMed isteği (222 ve 333 birlikte)
+        body = outbox[0].get_body(("plain",)).get_content()
+        assert "otomatik okunamayan: 1" in body and "Kaynaklara göre yeni e-posta: PubMed üstverisi: 1; PubMed Central XML: 1" in body
+        assert "'Okunamayan Makaleler' sayfasına alınmayan makale: 1" in body
+        assert "Yazar odaklı arama: e-postası bilinmeyen hedef yazar 0;" in body
+        sheets = pd.read_excel(io.BytesIO(next(outbox[0].iter_attachments()).get_content()), sheet_name=None)
+        people = sheets["Kişiler"].set_index("E-posta")
+        assert people.loc["jin.park@snu.ac.kr", "Kaynak"] == "PubMed üstverisi"
+        assert people.loc["jin.park@snu.ac.kr", "Eşleşme"] == "Tam metin: yazara bağlandı"
+        assert "Okunamayan Makaleler" not in sheets                   # yeni adres veremez: liste boş, sayfa yok
+    finally:
+        shutil.rmtree(root)
+
+
+def test_enrich_option_is_stored_and_can_be_turned_off():
+    root = _new_root()
+    try:
+        meta = create_job(root, [("scopus.csv", io.BytesIO(CSV))], "ad.soyad@selcuk.edu.tr", FILTERS, True,
+                          enrich_authors=False)
+        assert read_json(root / meta["id"] / "meta.json")["enrich_authors"] is False
+        outbox = Outbox()
+        assert worker.process(root / meta["id"], fetcher=FakeFetcher(), lookup=lambda d, **k: OA, sender=outbox,
+                              net=MetaNet()) == "done"
+        assert "Yazar odaklı arama" not in outbox[0].get_body(("plain",)).get_content()
+        meta = create_job(root, [("scopus.csv", io.BytesIO(CSV))], "ad.soyad@selcuk.edu.tr", FILTERS, False)
+        assert read_json(root / meta["id"] / "meta.json")["enrich_authors"] is False   # tam metin kapalıysa
     finally:
         shutil.rmtree(root)
 

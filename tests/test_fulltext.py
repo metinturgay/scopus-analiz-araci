@@ -549,7 +549,9 @@ def test_rate_limiter_spaces_requests_across_threads():
     for t in threads:
         t.join()
     stamps.sort()
-    assert all(b - a >= 0.035 for a, b in zip(stamps, stamps[1:]))  # Windows zamanlayıcısı ~16 ms oynar
+    # 8 istek en az 7 aralık sürer. Ardışık farklara bakılmaz: iş parçacığının uyanma anı (Windows ~16 ms) oynar ve
+    # sınırlayıcı doğruyken bile iki damga arasında 35 ms'den az kalabiliyordu (yüklü makinede ara sıra düşüyordu)
+    assert stamps[-1] - stamps[0] >= 7 * 0.05 - 0.03
 
 
 def test_pooled_opener_keeps_connections_alive_and_does_not_follow_redirects():

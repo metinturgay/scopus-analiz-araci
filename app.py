@@ -6,6 +6,7 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
+from author_enrich import enrich_authors
 from fulltext import (
     RETRYABLE,
     SOURCE_SCOPUS,
@@ -17,6 +18,7 @@ from fulltext import (
     fulltext_contacts,
     lookup_open_access,
     match_title,
+    needs_reading,
     normalize_doi,
     previous_author_contacts,
     process_paper,
@@ -35,6 +37,7 @@ from scopus_parser import (
     read_scopus_csv,
 )
 from cache import cached_lookup, open_cache
+from sources import REAL_NET, add_metadata_emails, add_oa_layers, apply_core, core_key
 from completion import NotAResultFile, complete, match_pdf, read_workbook
 from jobs import ALLOWED_DOMAIN, create_job, jobs_dir, queue_position, read_json, valid_recipient
 from report import (
@@ -237,6 +240,10 @@ def render_server_job(data, f: dict) -> None:
                 "Tam metinden diğer yazarları da ara (3. sekmedeki işlem)", value=True,
                 help=f"Bu dosyalarda tahmini süre: {max(1, round(hours * 60))} dk" if hours < 1 else
                      f"Bu dosyalarda tahmini süre: yaklaşık {hours:.1f} saat")
+            enrich = st.checkbox(
+                "E-postası hâlâ bilinmeyen hedef yazarları ORCID'den ve diğer açık yayınlarından da ara", value=True,
+                help="Tam metin işleminden sonra, PDF indirmeden: herkese açık ORCID adresi ve yazarın PubMed/PMC'deki "
+                     "başka makaleleri. Adres yalnız o yazara tek anlamlı bağlanıyorsa eklenir.")
             submitted = st.form_submit_button("Sunucuda işlemeyi başlat", type="primary")
         if submitted:
             if f["mode"] == MODE_SELECT and not f["selected"]:
@@ -246,7 +253,8 @@ def render_server_job(data, f: dict) -> None:
             else:
                 try:
                     with st.spinner("Dosyalar sunucuya kaydediliyor…"):
-                        meta = create_job(root, [(u.name, u) for u in data["files"]], email, f, fulltext)
+                        meta = create_job(root, [(u.name, u) for u in data["files"]], email, f, fulltext,
+                                          enrich_authors=fulltext and enrich)
                 except ValueError as exc:
                     st.error(str(exc))
                 else:
@@ -628,13 +636,15 @@ def render_fulltext(data, f: dict) -> None:
                      type="primary", key="oa_query"):
             bar = st.progress(0.0, text="OpenAlex sorgulanıyor…")
             cache = _shared_cache()
-            found = cached_lookup(
-                to_ask, lookup_open_access, cache,
-                progress=lambda d, t, label: bar.progress(d / t, text=f"Açık erişim ({label}): {_fmt(d)}/{_fmt(t)} DOI"))
+            show = lambda d, t, label: bar.progress(min(1.0, d / max(t, 1)),  # noqa: E731
+                                                    text=f"Açık erişim ({label}): {_fmt(d)}/{_fmt(t)}")
+            found = cached_lookup(to_ask, lookup_open_access, cache, progress=show)
+            # kapalı makaleler dahil PubMed üstverisi; sunucuda Springer anahtarı varsa Springer XML
+            state["oa_notes"] = state.get("oa_notes", []) + add_oa_layers(found, REAL_NET, cache, progress=show)
             state["oa"] = {**(state["oa"] or {}), **found}
             state["asked"].update(to_ask)
             if cache is not None:
-                hits = cache.get_results([d for d in to_ask if d in found and found[d]["is_oa"]])
+                hits = cache.get_results([d for d in to_ask if needs_reading(found.get(d))])
                 state["results"].update(hits)
                 state["from_cache"] = state.get("from_cache", 0) + len(hits)
                 _save_known_authors(cache, contacts)
@@ -654,10 +664,16 @@ def render_fulltext(data, f: dict) -> None:
     c1.metric("Açık erişim", _fmt(n_oa))
     c2.metric("Abonelikli (indirilmez)", _fmt(n_closed))
     c3.metric("OpenAlex'te bulunamadı", _fmt(len(asked) - n_oa - n_closed))
+    n_meta = sum(1 for d in asked if d in oa and not oa[d]["is_oa"] and oa[d].get("pubmed_emails"))
+    if n_meta:
+        st.caption(f"Abonelikli makalelerden {_fmt(n_meta)}'inin PubMed kaydında yazar e-postası var; bunlar makale "
+                   "indirilmeden PubMed üstverisinden alınır.")
+    for note in state.get("oa_notes", []):
+        st.caption(note)
 
     st.subheader("2 · Otomatik okuma")
     running = _job_active(state.get("job"))
-    pending = [d for d in dois if d in oa and oa[d]["is_oa"] and d not in results]
+    pending = [d for d in dois if needs_reading(oa.get(d)) and d not in results]
     read = sum(1 for r in results.values() if r["status"] == ST_OK)
     st.write(f"Okunan: **{_fmt(read)}** · sırada: **{_fmt(len(pending))}**")
     if state.get("from_cache"):
@@ -673,6 +689,23 @@ def render_fulltext(data, f: dict) -> None:
 
     st.subheader("3 · Tarayıcınızla tamamlayın")
     blocked = [r for r in results.values() if r["status"] == ST_BLOCKED]
+    hidden = 0
+    if blocked and "DOI" in papers.columns:  # hedef yazarlarının hepsinin adresi başka yoldan bulunduysa gizlenir
+        enriched = state.get("enriched")
+        key = (state.get("extra_rev"), 0 if enriched is None else len(enriched), len(blocked), str(f))
+        if state.get("blocked_keep", (None,))[0] != key:  # büyük veride her yenilemede baştan hesaplanmasın
+            known_now = set(known_ids)
+            for rows in (state.get("extra_rows"), enriched):
+                if rows is not None and len(rows):
+                    known_now |= set(known_author_emails(rows))
+            subset = papers.loc[papers["DOI"].map(normalize_doi).isin({r["doi"] for r in blocked})]
+            state["blocked_keep"] = (key, set(eligible_dois(subset, f, normalize_doi, frozenset(known_now))[0]))
+        keep = state["blocked_keep"][1]
+        hidden = len(blocked) - sum(1 for r in blocked if r["doi"] in keep)
+        blocked = [r for r in blocked if r["doi"] in keep]
+    if hidden:
+        st.caption(f"Okunamayan {_fmt(hidden)} makale listede yok: hedef ülkelerdeki tüm yazarlarının adresi başka "
+                   "yoldan (PubMed üstverisi, diğer makaleler, ORCID) bulundu.")
     if blocked:
         blank = pd.Series("", index=papers.index)
         title_of = {normalize_doi(d): (t, y) for d, t, y in
@@ -696,6 +729,19 @@ def render_fulltext(data, f: dict) -> None:
                 state["results"].pop(d, None)
             _start_job(retry, state, retry=True)
             st.rerun()
+        if core_key() and not running and st.button(
+                f"Okunamayan {_fmt(len(blocked))} makaleyi CORE'daki kopyalarından dene", key="core_try",
+                help="CORE (kurum arşivlerinin toplayıcısı) resmî API'sinden tam metin; yalnız sunucuda anahtar "
+                     "tanımlıysa görünür. Kota dolarsa adım kendiliğinden durur."):
+            bar = st.progress(0.0, text="CORE sorgulanıyor…")
+            changed, note = apply_core(state["results"], [r["doi"] for r in blocked], REAL_NET,
+                                       progress=lambda d, t: bar.progress(d / max(t, 1), text=f"CORE: {d}/{t}"))
+            cache = _shared_cache()
+            if cache is not None and changed:
+                cache.put_results(changed)
+            state["oa_notes"] = state.get("oa_notes", []) + ([note] if note else []) + [
+                f"CORE: {len(changed)} makale okundu."]
+            st.rerun()
         st.dataframe(table, hide_index=True, height=300, column_config={
             "Aç": st.column_config.LinkColumn("Aç", display_text="Makaleyi aç", width="small"),
             "E-postasız yazar": st.column_config.NumberColumn(
@@ -715,19 +761,53 @@ def render_fulltext(data, f: dict) -> None:
         for name, why in bad:
             st.warning(f"{name}: {why}")
 
-    st.subheader("Sonuç")
     started = time.monotonic()
-    results = dict(state["results"])  # yüklenen PDF'ler ve arka planda yeni bitenler dahil
+    results = {d: dict(r) for d, r in state["results"].items()}  # yüklenen PDF'ler ve yeni bitenler dahil (kopya)
+    add_metadata_emails(results, oa)  # PubMed üstverisindeki adresler (engellenen makalelerde de)
     extra = _new_contacts(papers, state["listed"], results, state)
     rev = state["extra_rev"]
     cache = _shared_cache()
     if cache is not None and state.get("authors_saved_rev") != rev and len(extra):
         _save_known_authors(cache, extra)  # tam metinde yazara bağlanan adresler sonraki işler için
         state["authors_saved_rev"] = rev
+    _render_author_search(papers, f, state, extra)
+    st.subheader("Sonuç")
     try:
         _render_results(data, f, state, results, extra, contacts, rev)
     finally:
         state["result_seconds"] = time.monotonic() - started
+
+
+MAX_TARGETS_BROWSER = 3_000  # tarayıcıdan yazar odaklı aramada en çok bu kadar hedef yazar (fazlası sunucu işinde)
+
+
+def _render_author_search(papers: pd.DataFrame, f: dict, state: dict, extra: pd.DataFrame) -> None:
+    """4. adım: makale katmanlarından sonra e-postası hâlâ bilinmeyen hedef yazarlar (ORCID, diğer açık yayınlar)."""
+    st.subheader("4 · Yazar odaklı arama")
+    done = state.get("enriched_stats")
+    if done:
+        st.caption(f"Aranan hedef yazar: {_fmt(done['hedef'])}; ORCID'den bulunan: {_fmt(done['orcid'])}; diğer açık "
+                   f"yayınlarından bulunan: {_fmt(done['cross'])}." + (f" {done['not']}" if done["not"] else ""))
+    if _job_active(state.get("job")):
+        st.caption("Okuma bitince e-postası hâlâ bilinmeyen yazarları ORCID'den ve diğer açık yayınlarından "
+                   "arayabilirsiniz.")
+        return
+    if f["mode"] == MODE_SELECT and not f["selected"]:
+        return
+    st.caption("PDF indirmeden: e-postası hâlâ bilinmeyen hedef yazarların herkese açık ORCID adresi ve PubMed/PMC'deki "
+               "başka makalelerinde yazdıkları adres aranır. Adres yalnız o yazara tek anlamlı bağlanıyorsa eklenir. "
+               f"Tarayıcıdan en çok {_fmt(MAX_TARGETS_BROWSER)} yazar aranır (çok makalesi olanlar önce); "
+               "daha fazlası için sunucuda işleyin.")
+    if not st.button("E-postasız hedef yazarları ORCID'den ve diğer açık yayınlarından ara", key="author_search"):
+        return
+    listed = state["listed"]
+    so_far = pd.concat([x for x in (listed, extra) if len(x)] or [listed], ignore_index=True)
+    known = set(state["known_ids"]) | set(known_author_emails(extra))
+    status = st.empty()
+    rows, stats = enrich_authors(papers, f, frozenset(known), so_far, REAL_NET, _shared_cache(),
+                                 progress=lambda text: status.caption(text), limit=MAX_TARGETS_BROWSER)
+    state["enriched"], state["enriched_stats"] = rows, stats
+    st.rerun()
 
 
 def _render_results(data, f: dict, state: dict, results: dict, extra: pd.DataFrame,
@@ -735,6 +815,9 @@ def _render_results(data, f: dict, state: dict, results: dict, extra: pd.DataFra
     previous = state.get("previous")
     if previous is not None and len(previous):
         extra = pd.concat([previous, extra], ignore_index=True) if len(extra) else previous
+    enriched = state.get("enriched")
+    if enriched is not None and len(enriched):
+        extra = pd.concat([extra, enriched], ignore_index=True) if len(extra) else enriched
     if extra.empty:
         st.info("Henüz tam metinden yeni e-posta bulunmadı.")
         return
@@ -748,7 +831,7 @@ def _render_results(data, f: dict, state: dict, results: dict, extra: pd.DataFra
     if f["mode"] == MODE_SELECT and not f["selected"]:
         st.info("Kenar çubuğundan en az bir ülke seçin.")
         return
-    people = people_for("fulltext", (data["key"], only_new, rev), lambda: extra if only_new else pd.concat(
+    people = people_for("fulltext", (data["key"], only_new, rev, 0 if state.get("enriched") is None else len(state["enriched"])), lambda: extra if only_new else pd.concat(
         [contacts.assign(Kaynak=SOURCE_SCOPUS), extra], ignore_index=True), f)
     if people.empty:
         st.warning("Seçilen ölçütlere uyan kişi bulunamadı.")

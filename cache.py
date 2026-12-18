@@ -14,7 +14,11 @@ Saklama süreleri (KVKK; süre dolan kayıt silinir, en uzun süre 2 yıl):
   yazar kimliği -> e-posta 2 yıl  Scopus Yazar ID'si güvenilir bir eşleşmeyle (yazışma adresinde "Kesin"/"Olası"
                                  ya da tam metinde yazara bağlanan) e-postaya bağlanmış yazar. Süre, adresin son
                                  kez bir CSV'de ya da tam metinde görüldüğü andan sayılır; önbellekten türetilen
-                                 satırlar süreyi uzatmaz.
+                                 satırlar süreyi uzatmaz. ORCID'den ve yazarın diğer açık yayınlarından
+                                 (author_enrich.py) bulunan adresler de buraya yazılır.
+  sorgulanmış yazar      30 gün  ORCID'i ya da diğer yayınları sorulup herkese açık adresi çıkmayan yazar
+                                 (ORCID iD / OpenAlex yazar kimliği; e-posta yok). Aynı kişi her işte yeniden
+                                 sorulmasın (ORCID kuralı: kayıtları sürekli yoklamayın).
 """
 from __future__ import annotations
 
@@ -32,6 +36,7 @@ KEEP_OK = 730 * DAY
 KEEP_BLOCKED = 30 * DAY
 KEEP_OA = 90 * DAY
 KEEP_OA_MISSING = 30 * DAY
+KEEP_SEEN = 30 * DAY
 MISSING = json.dumps({"_missing": True})  # oa tablosunda negatif kayıt (sabit metin: SQL'de karşılaştırılır)
 PURGE_EVERY = DAY
 _CHUNK = 500  # SQLite parametre sınırının altında
@@ -69,6 +74,8 @@ class FulltextCache:
             con.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value REAL)")
             con.execute("CREATE TABLE IF NOT EXISTS author_email (author_id TEXT PRIMARY KEY, email TEXT NOT NULL, "
                         "saved REAL NOT NULL)")
+            con.execute("CREATE TABLE IF NOT EXISTS seen (kind TEXT NOT NULL, key TEXT NOT NULL, saved REAL NOT NULL, "
+                        "PRIMARY KEY (kind, key))")
         for f in (self.path, Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
             if f.exists():
                 try:
@@ -97,6 +104,7 @@ class FulltextCache:
             n += con.execute("DELETE FROM oa WHERE saved < ? OR (data = ? AND saved < ?)",
                              (now - KEEP_OA, MISSING, now - KEEP_OA_MISSING)).rowcount
             n += con.execute("DELETE FROM author_email WHERE saved < ?", (now - KEEP_OK,)).rowcount
+            n += con.execute("DELETE FROM seen WHERE saved < ?", (now - KEEP_SEEN,)).rowcount
             con.execute("INSERT OR REPLACE INTO meta VALUES ('purged', ?)", (now,))
         return n
 
@@ -198,6 +206,28 @@ class FulltextCache:
                 con.executemany("INSERT OR REPLACE INTO author_email VALUES (?, ?, ?)", rows)
         return len(rows)
 
+    # ----------------------------------------- sorgulanmış, adresi çıkmamış yazar
+    def get_seen(self, kind: str, keys, now: float | None = None) -> set[str]:
+        """`kind` ("orcid", "cross") için son 30 günde sorulmuş anahtarlar."""
+        now = time.time() if now is None else now
+        keys = list(dict.fromkeys(str(k) for k in keys if k))
+        out: set[str] = set()
+        with self._connect() as con:
+            for i in range(0, len(keys), _CHUNK):
+                part = keys[i:i + _CHUNK]
+                rows = con.execute(f"SELECT key FROM seen WHERE kind = ? AND saved >= ? AND key IN "
+                                   f"({','.join('?' * len(part))})", [kind, now - KEEP_SEEN, *part]).fetchall()
+                out.update(r[0] for r in rows)
+        return out
+
+    def put_seen(self, kind: str, keys, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        rows = [(kind, str(k), now) for k in dict.fromkeys(keys) if k]
+        if rows:
+            with self._connect() as con:
+                con.executemany("INSERT OR REPLACE INTO seen VALUES (?, ?, ?)", rows)
+        return len(rows)
+
     def stats(self) -> dict:
         with self._connect() as con:
             ok = con.execute("SELECT COUNT(*) FROM result WHERE status = ?", (ST_OK,)).fetchone()[0]
@@ -205,8 +235,9 @@ class FulltextCache:
             oa = con.execute("SELECT COUNT(*) FROM oa WHERE data != ?", (MISSING,)).fetchone()[0]
             gone = con.execute("SELECT COUNT(*) FROM oa WHERE data = ?", (MISSING,)).fetchone()[0]
             ids = con.execute("SELECT COUNT(*) FROM author_email").fetchone()[0]
+            seen = con.execute("SELECT COUNT(*) FROM seen").fetchone()[0]
         return {"okunan": ok, "engelli": blocked, "açık erişim bilgisi": oa, "bulunamayan DOI": gone,
-                "yazar kimliği": ids,
+                "yazar kimliği": ids, "sorgulanmış yazar": seen,
                 "dosya_MB": round(self.path.stat().st_size / 1e6, 1)}
 
 

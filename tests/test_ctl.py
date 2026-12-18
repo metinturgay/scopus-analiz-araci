@@ -151,6 +151,28 @@ def test_update_without_sessions_does_not_wait():
         shutil.rmtree(home, ignore_errors=True)
 
 
+def test_api_conf_new_keys_and_quotes_are_handled():
+    text = CTL.read_text(encoding="utf-8")
+    assert "SPRINGER_API_KEY" in text and "CORE_API_KEY" in text      # beyaz listede (her platformda)
+    if not SUPPORTED:
+        print("atlandı (bash/setsid yok)")
+        return
+    home, env = _sandbox()
+    try:
+        (home / "partner-bul" / "api.conf").write_text(
+            'SPRINGER_API_KEY="sp ring"\nCORE_API_KEY=\'co=re==\'\nNCBI_API_KEY="\nOPENALEX_API_KEY=""\n')
+        _ctl(env, "start", "worker")
+        environ = Path(f"/proc/{_pid(home, 'worker')}/environ").read_bytes().split(b"\0")
+        assert b"SPRINGER_API_KEY=sp ring" in environ                    # çift tırnak atıldı
+        assert b"CORE_API_KEY=co=re==" in environ                        # tek tırnak atıldı, '=' korundu
+        assert b'NCBI_API_KEY="' in environ                              # tek tırnak karakteri: dokunulmaz
+        assert not any(e.startswith(b"OPENALEX_API_KEY=") for e in environ)   # "" boş sayılır
+    finally:
+        _ctl(env, "stop")
+        time.sleep(0.5)
+        shutil.rmtree(home, ignore_errors=True)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -433,11 +433,14 @@ MATCH_CORR_ONLY = "Yalnız yazışma adresi"
 MATCH_TEXT_AUTHOR = "Tam metin: yazara bağlandı"   # 3. sekme (fulltext.py)
 MATCH_TEXT_ONLY = "Tam metin: yazar belirsiz"
 MATCH_PREVIOUS = "Önceki makale: Scopus Yazar ID"   # ortak önbellekteki yazar kimliği -> e-posta eşleşmesi
+MATCH_CROSS_ORCID = "Çapraz yayın: ORCID"           # author_enrich.py: yazarın herkese açık ORCID e-postası
+MATCH_CROSS_PAPER = "Çapraz yayın: yazara bağlandı"  # author_enrich.py: yazarın başka bir PMC/PubMed yayını
+# Aynı adresin birden çok satırı varsa sıralaması küçük olan kalır: Scopus satırı her zaman üstündür.
 _MATCH_RANK = {MATCH_EXACT: 0, MATCH_PROBABLE: 1, MATCH_PREVIOUS: 1.5, MATCH_CORR_ONLY: 2, MATCH_TEXT_AUTHOR: 3,
-               MATCH_TEXT_ONLY: 4}
+               MATCH_CROSS_PAPER: 3.3, MATCH_CROSS_ORCID: 3.6, MATCH_TEXT_ONLY: 4}
 # Yazar kimliğine e-posta bağlamaya yetecek kadar güvenilir eşleşmeler (yazışma adresi ya da tam metinde yazara
 # bağlanan adres). "Yalnız yazışma adresi" ve "yazar belirsiz" kimliğe bağlı olmadığından girmez.
-TRUSTED_MATCHES = (MATCH_EXACT, MATCH_PROBABLE, MATCH_TEXT_AUTHOR)
+TRUSTED_MATCHES = (MATCH_EXACT, MATCH_PROBABLE, MATCH_TEXT_AUTHOR, MATCH_CROSS_PAPER, MATCH_CROSS_ORCID)
 
 
 def known_author_emails(contacts: pd.DataFrame) -> dict[str, str]:

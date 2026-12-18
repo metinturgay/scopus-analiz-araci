@@ -94,7 +94,7 @@ def test_second_job_reads_nothing_again():
         people1, people2 = xl1["Kişiler"].set_index("E-posta"), xl2["Kişiler"].set_index("E-posta")
         assert set(people1.index) == set(people2.index)                  # aynı kişiler
         # İlk işte tam metinden yazara bağlanan adres, ikincide makale hiç sorulmadan yazar kimliğinden gelir
-        assert people1.loc["fjgarcia@ual.es", "Kaynak"] == "Makale tam metni"
+        assert people1.loc["fjgarcia@ual.es", "Kaynak"] == "PubMed Central XML"
         assert people2.loc["fjgarcia@ual.es", "Kaynak"] == "Önceki makaleden (Scopus Yazar ID)"
         assert "Scopus yazar kimliğiyle gelen e-posta (ağ isteği yok): 1" in body2
     finally:

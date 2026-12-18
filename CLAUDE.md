@@ -30,13 +30,15 @@ Kaynak, kullanıcının kendi kurum hesabıyla Scopus'tan indirdiği CSV dışa 
 | `scopus_parser.py` | CSV okuma, yazışma adresi ayrıştırma, yazar eşleştirme, ülke normalizasyonu, tekilleştirme. Streamlit'e bağımlı değildir. |
 | `scopus_query.py` | Anahtar kelimelerden Scopus gelişmiş arama sorgusu ve sonuç bağlantısı üretir. |
 | `fulltext.py` | 3. sekme: OpenAlex açık erişim sorgusu, kibar indirici, PDF/XML/dergi sayfasından e-posta ayıklama ve yazara bağlama. Streamlit'e bağımlı değildir. |
+| `sources.py` | Ek resmî API katmanları: PubMed üstverisi (`db=pubmed`), Springer OpenAccess XML, CORE v3 tam metni. Ağ `Net` sınıfından geçer (testlerde sahte). |
+| `author_enrich.py` | Yazar odaklı çapraz arama: e-postası bilinmeyen hedef yazarlar için ORCID ve yazarın diğer açık yayınları (PubMed/PMC). |
 | `report.py` | Kişi listesinin süzülmesi (`build_people`), ön süzgeç (`eligible_dois`), verim puanı (`paper_scores`), Excel (`to_excel`), siteler arası sıralama. Arayüz ve işçi ortak kullanır. |
 | `jobs.py`, `worker.py`, `mailer.py` | Sunucu modu: iş kuyruğu, arka plan işçisi, e-posta (aşağıda "Kurum sunucusu"). |
 | `completion.py` | Elle tamamlama: e-postayla gelen Excel + kaydedilen PDF'ler → güncel Excel (CSV gerekmez). |
 | `cache.py` | Ortak tam metin önbelleği (SQLite; yalnız kurum sunucusunda, aşağıda "Ortak önbellek"). |
 | `deploy/server/` | Sunucu betikleri (`partner-bul-ctl`, `partner-bul-watchdog`) ve kurulum/yayın kılavuzu (`README.md`). |
 | `tools/elsevier_api_test.py` | Elsevier API anahtarı erişim testi (aşağıda). |
-| `tests/test_*.py` | Uydurma verilerle birim testleri (parser, query, report, fulltext, server, cache, completion, app, ctl, api_tool); dış ağ kullanmaz (Keep-Alive testi yerel bir HTTP sunucusu açar). `test_ctl` gerçek denetimi yalnız Linux'ta yapar (bash + setsid; Windows'ta atlanır). |
+| `tests/test_*.py` | Uydurma verilerle birim testleri (parser, query, report, fulltext, sources, author_enrich, server, cache, completion, app, ctl, api_tool); dış ağ kullanmaz (Keep-Alive testi yerel bir HTTP sunucusu açar). `test_ctl` gerçek denetimi yalnız Linux'ta yapar (bash + setsid; Windows'ta atlanır). |
 | `.streamlit/config.toml` | Dosya başına yükleme sınırı (`maxUploadSize = 500` MB). |
 
 ## Çalışma mantığı (2. sekme)
@@ -225,6 +227,66 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
 - Streamlit notu: sekmelerden biri `st.stop()` çağırırsa sonraki sekmeler hiç çizilmez; bu yüzden sekmeler
   fonksiyon olarak yazılıp `return` ile çıkar. Sekme adındaki "1." Markdown'da liste sayılır, `1\\.` yazılır.
 
+## Ek kaynak katmanları (2026-12-18, `sources.py`, `author_enrich.py`)
+
+Tam metin okumasından sonra adresi hâlâ bilinmeyen yazarlar için yalnız **resmî, açık API'ler**; hiçbir
+kapalı makale indirilmez, bot doğrulaması aşılmaz, anahtarlar yalnız ortam değişkeninden okunur ve günlüğe/
+nota yazılmaz (Springer anahtarı URL'de durduğu için URL hiç yazılmaz). Anahtarı tanımsız katman sessizce atlanır.
+
+```
+lookup_open_access (pmid de saklanır: OpenAlex ids.pmid, yoksa NCBI idconv)
+  -> add_oa_layers  PubMed üstverisi: PMID'li ve PMC'den adres gelmemiş TÜM makaleler (kapalılar dahil);
+                    efetch db=pubmed POST, 200 PMID/istek, düşen parti 50'lik parçalarla; Affiliation içindeki
+                    adres, tek yazara aitse onun adıyla -> oa[doi]["pubmed_emails"]. Eski önbellek kaydında
+                    "pmid" anahtarı yoksa OpenAlex'ten (select=doi,ids) tamamlanır.
+                    Springer (SPRINGER_API_KEY): Springer/Nature/BMC önekli ya da bağlantılı açık makaleler,
+                    JATS uç noktası, 20 DOI'lik OR sorgusu, ≤1,5 istek/sn; 401/403/429'da adım durur.
+                    -> oa[doi]["springer_emails"] (None: Springer'de yok)
+  -> okunacaklar    needs_reading(info) = açık erişim YA DA pubmed_emails dolu (işçi, 3. sekme, önbellek, sıralama)
+  -> process_paper  kapalı + pubmed_emails -> ST_OK "PubMed üstverisi" (hiçbir istek yok); açık: PMC, Springer,
+                    PDF, dergi sayfası
+  -> apply_core     (CORE_API_KEY) otomatik okunamayan AÇIK makaleler, işte yalnız hâlâ hedef yazarı olanlar;
+                    Bearer, 10 DOI/istek, ≤0,5 istek/sn; fullText'in ilk 15.000 + son 10.000 karakteri (kaynakça
+                    ortası okunmaz); 429'da Retry-After ≤120 sn bir kez beklenir, sonra/401/403'te durur
+  -> add_metadata_emails  PubMed adresleri PDF/PMC sonucuna ve engellenen makaleye de eklenir (engellenen
+                    makalenin durumu değişmez: kullanıcı yine tamamlayabilir)
+  -> enrich_authors (iş seçeneği enrich_authors, varsayılan açık; 3. sekmede "4 · Yazar odaklı arama" düğmesi,
+                    en çok 3.000 yazar; sunucuda 20.000)
+       hedef: süzgeçteki ülkelerde (belirsiz dahil) e-postası bilinmeyen benzersiz Scopus yazarı; çok makalesi
+              olan ve ilk/son yazar önce
+       A) OpenAlex: yazarın son 2 makalesinin yazar listesi, soyadı + ilk harf ile TEK aday -> OpenAlex kimliği, ORCID
+          (iki makale farklı kişiye çıkarsa kullanılmaz)
+       B) ORCID pub API /v3.0/{orcid}/email (anonim, ≤8 istek/sn, iş başına ≤10.000; 503'te bir kez daha;
+          401/403/429'da durur) -> Eşleşme "Çapraz yayın: ORCID", Kaynak "ORCID"
+       C) OpenAlex author.id (25 yazar/istek), has_pmid, son 7 yıl, işin kendi makaleleri hariç, yazar başına en
+          yeni 3 makale -> PubMed üstverisi, olmazsa PMC XML; adres yalnız o makalede adı hedefle aynı olan yazara
+          aitse -> "Çapraz yayın: yazara bağlandı", Kaynak "Yazarın diğer açık yayını (PMC/PubMed)"
+       listede başka birine ait adres verilmez; aynı adres iki yazara çıkarsa hiçbirine verilmez. Bulunanlar
+       author_email'e (2 yıl), adresi çıkmayan ORCID/OpenAlex kimlikleri `seen` tablosuna (30 gün) yazılır.
+```
+
+- Kaynak sütunu artık katmanı gösterir: "PubMed Central XML", "PubMed üstverisi", "Springer OpenAccess XML",
+  "CORE tam metni"; PDF/dergi sayfası yine "Makale tam metni". İki çapraz eşleşme `TRUSTED_MATCHES` içindedir
+  (yazar kimliği haritasına girer) ama `_MATCH_RANK`'te Scopus satırlarından ve tam metin eşleşmesinden sonra gelir.
+- Sonuç postası: kaynak başına yeni adres sayısı ("Kaynaklara göre yeni e-posta", bir adres ilk geldiği kaynağa),
+  kapalı makalelerin PubMed'den adres veren sayısı, yazar odaklı arama özeti, Springer/CORE/ORCID durma notları.
+- **Okunamayan Makaleler** (Excel ve 3. sekme) tüm katmanlardan sonra güncel yazar kimlikleriyle süzülür: hedef
+  ülkelerde e-postası bilinmeyen yazarı kalmayan makale listeye girmez (postada sayısı yazılır).
+- Ölçüm (yereldeki 2 gerçek CSV'den 400 makalelik örnek, adresler yazdırılmadan): 384'ü OpenAlex'te, 64'ünde PMID;
+  PubMed kaydı 35 makalede 66 adres verdi, 30'u Scopus'ta yoktu (14'ü kapalı makalelerden). Örnekteki 1.275
+  ORCID'li yazardan sorulan 80 profilin 14'ünde (%17,5) herkese açık adres vardı.
+- **Gerçek sorgu (18.12.2026, sunucuda, anahtarlarla; süren 5 CSV'lik işin DOI'leri):** Springer adayı 1.245;
+  ilk 60'ı 3 istekte 7,4 sn, 27'si Springer'in açık erişim setinde, 27'sinde adres, 82 adres, hepsi yazara bağlı.
+  Bulunmayanlar tek tek sorulunca da yoktu (doi.org / Research Square kopyası): OR sorgusu kayıp vermiyor.
+  **Springer, sorgudaki hiçbir makale yoksa boş sonuç yerine HTTP 404 döndürür**: 404 "yok" sayılır (yoksa bu DOI'ler
+  her işte yeniden sorulurdu). CORE: okunamayan açık makale 5.843; ilk 40'ı 4 istekte 7,5 sn, 7'si adres verdi (10
+  adres). CORE bazı kayıtlarda boş `fullText` döndürür (atlanır); yanıt alanları `results`, `totalHits`, `doi`,
+  `fullText`. Kotalar bilinmiyor: 429/403 gelirse adım durur ve postaya not düşülür.
+- ORCID koşulları: ticari olmayan kullanım, kaydı sürekli yoklamamak (30 günlük `seen` bunun için), adresler toplu
+  e-posta için kullanılmaz (arayüzdeki kişisel veri uyarısı geçerli).
+- İşçide urllib3 günlüğü ERROR düzeyindedir: bozuk başlıklı yayıncı yanıtları (NoBoundaryInMultipartDefect) her
+  seferinde yığın dökümü yazıyordu; istek zaten sürüyordu.
+
 ## Kurum sunucusu (sunucu modu, 2026-12-18)
 
 Aynı kod iki yerde çalışır. `PARTNER_JOBS_DIR` tanımlı değilse (Streamlit Cloud) davranış değişmez.
@@ -264,8 +326,8 @@ tarayıcı kapansa da `worker.py` işi yürütür, tam Excel (Kişiler, Ülke Ö
   gider (`deliver` → "too_big"). Bilgi postası `notify=False` ile gider: o da 552 alırsa (ör. alıcının kutusu
   dolu) bir daha denenmez (önceden sonsuz özyineleme olurdu). Gönderen adresi `smtp.conf`'tan gelir (eski `PARTNER_MAIL_FROM` kaldırıldı).
 - İsteğe bağlı API anahtarları `~/partner-bul/api.conf`'ta (örnek `deploy/server/api.conf.ornek`; ctl yalnız
-  `OPENALEX_MAILTO`, `OPENALEX_API_KEY`, `NCBI_API_KEY` satırlarını okur, dosyayı kabuk betiği olarak
-  çalıştırmaz). `NCBI_API_KEY` varsa NCBI aralığı 0,4 → 0,12 sn ve istekler `api_key` taşır; OpenAlex
+  `OPENALEX_MAILTO`, `OPENALEX_API_KEY`, `NCBI_API_KEY`, `SPRINGER_API_KEY`, `CORE_API_KEY` satırlarını okur,
+  değeri saran tek/çift tırnağı atar, dosyayı kabuk betiği olarak çalıştırmaz). `NCBI_API_KEY` varsa NCBI aralığı 0,4 → 0,12 sn ve istekler `api_key` taşır; OpenAlex
   değişkenleri sorguya eklenir (`mailto` NCBI'ye gönderilmez). Değerleri Claude yazmaz.
 - Kuyruk kuralları (`jobs.py`): toplam 20, adres başına 3 etkin iş. İşçi tektir (flock), işler sırayla;
   tam metin sonuçları dakikada bir `results.json`'a yazılır, yeniden başlayınca sürer; 3 kez yarıda kalan iş
@@ -305,7 +367,8 @@ yükleyebilir; önbellek olmadan koca dosyalar baştan okunurdu. CSV adına gör
   600). **Streamlit Cloud'da kapalıdır**: kişisel veri yabancı platformda saklanmaz.
 - Saklanan: DOI başına okuma sonucu (durum, kaynak, makalede basılı yazar e-postaları ve adları, not,
   bağlantı) ve açık erişim bilgisi. Makale metni/PDF saklanmaz. Elle yüklenen PDF'lerin sonucu da saklanır.
-- **Saklama süreleri (KVKK, kullanıcı kararı: en çok 2 yıl):** okunan makale 2 yıl, kalıcı engelli
+- **Saklama süreleri (KVKK, kullanıcı kararı: en çok 2 yıl):** sorgulanıp adresi çıkmayan yazar (ORCID /
+  OpenAlex kimliği, `seen` tablosu; kişisel veri değil, yalnız kimlik) 30 gün, okunan makale 2 yıl, kalıcı engelli
   (403, bot doğrulaması, robots.txt) 30 gün, yazar kimliği → e-posta 2 yıl (`author_email`; son görüldüğü
   andan), açık erişim bilgisi 90 gün; OpenAlex/PMC'de **bulunamayan DOI**
   30 gün (negatif kayıt, `oa` tablosunda `{"_missing": true}`); geçici hatalar hiç saklanmaz. Negatif kayıt
@@ -345,6 +408,8 @@ python tests/test_parser.py
 python tests/test_query.py
 python tests/test_report.py      # ön süzgeç ve verim puanı
 python tests/test_fulltext.py
+python tests/test_sources.py      # PubMed üstverisi, Springer, CORE (sahte ağ)
+python tests/test_author_enrich.py
 python tests/test_server.py      # Excel'i geri okumak için openpyxl ister (yalnız test)
 python tests/test_cache.py
 python tests/test_completion.py  # openpyxl ister

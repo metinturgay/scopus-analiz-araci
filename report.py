@@ -181,6 +181,22 @@ def _ids_and_countries(row: dict) -> list[tuple[str, str | None]]:
     return list(zip(ids, countries))
 
 
+def country_filter(f: dict):
+    """Kenar çubuğu süzgecine göre ülke -> hedef mi? Ülke belirsizse (None) hedef sayılır (güvenli taraf)."""
+    wanted = {s.casefold() for s in f.get("selected", ())}
+    mode = f.get("mode")
+
+    def relevant(country: str | None) -> bool:
+        if country is None:
+            return True
+        if mode == MODE_SELECT:
+            return country.casefold() in wanted
+        if mode == MODE_NO_TR:
+            return country != TR_COUNTRY
+        return True
+    return relevant
+
+
 def eligible_dois(papers: pd.DataFrame, f: dict, normalize, known_ids=frozenset()) -> tuple[list[str], dict]:
     """Açık erişim sorgusuna ve tam metin okumaya değecek DOI'ler (ön süzgeç; ağ isteği yok).
 
@@ -195,17 +211,7 @@ def eligible_dois(papers: pd.DataFrame, f: dict, normalize, known_ids=frozenset(
     """
     if "DOI" not in papers.columns:
         return [], {}
-    wanted = {s.casefold() for s in f.get("selected", ())}
-    mode = f.get("mode")
-
-    def relevant(country: str | None) -> bool:
-        if country is None:   # ülke belirsiz: elenmez
-            return True
-        if mode == MODE_SELECT:
-            return country.casefold() in wanted
-        if mode == MODE_NO_TR:
-            return country != TR_COUNTRY
-        return True
+    relevant = country_filter(f)
 
     known_ids = known_ids or frozenset()
     keep: dict[str, None] = {}
@@ -245,9 +251,13 @@ def author_table(papers: pd.DataFrame, dois: set[str], normalize) -> pd.DataFram
 
 
 def prioritize(dois: list[str], oa: dict, scores: dict[str, int]) -> list[str]:
-    """PMC'den hazır gelenler en önde (ağ isteği yok); sonra verim katmanları, her katman siteler arasında dağıtılır."""
-    ready = [d for d in dois if oa[d].get("pmc_emails")]
-    rest = [d for d in dois if not oa[d].get("pmc_emails")]
+    """Hazır gelenler en önde (ağ isteği yok: PMC, Springer XML, kapalı makalenin PubMed üstverisi); sonra verim
+    katmanları, her katman siteler arasında dağıtılır."""
+    def ready_now(info):
+        return bool(info.get("pmc_emails") or info.get("springer_emails")
+                    or (not info.get("is_oa") and info.get("pubmed_emails")))
+    ready = [d for d in dois if ready_now(oa[d])]
+    rest = [d for d in dois if not ready_now(oa[d])]
     ordered = list(ready)
     for i, floor in enumerate(_TIERS):
         ceiling = _TIERS[i - 1] if i else None

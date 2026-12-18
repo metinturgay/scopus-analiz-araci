@@ -13,7 +13,7 @@ Adres: https://ardek.selcuk.edu.tr/partner-bul — CyberPanel / OpenLiteSpeed su
   logs/     web.log, worker.log, watchdog.log, update.log
   run/      PID'ler, kilitler, watchdog.last, auto-update işareti
   smtp.conf posta hesabı (600) — depoda yok, yalnız sunucuda
-  api.conf  isteğe bağlı OpenAlex/NCBI anahtarları (600; örnek api.conf.ornek) — depoda yok
+  api.conf  isteğe bağlı OpenAlex/NCBI/Springer/CORE anahtarları (600; örnek api.conf.ornek) — depoda yok
 ```
 
 ## Yayın iş akışı
@@ -66,8 +66,12 @@ partner-bul-ctl sessions               # siteye açık bağlantı sayısı (yeni
    açılan @ardek.selcuk.edu.tr kutusu işe yaramaz: sunucu IP'si üniversite ağ geçidinde engelli). İzin 600.
    Hesap bilgisini sunucu sahibi kendisi yazar; depoya ve sohbete girmez.
 5. İsteğe bağlı `api.conf` (`deploy/server/api.conf.ornek` biçiminde, izin 600): `NCBI_API_KEY` NCBI
-   isteklerini saniyede 3'ten 8'e çıkarır; `OPENALEX_MAILTO`/`OPENALEX_API_KEY` OpenAlex'e eklenir. Dosya kabuk
-   betiği olarak çalıştırılmaz, yalnız bu üç anahtar okunur; değişince `partner-bul-ctl restart`. Boş bırakılabilir.
+   isteklerini saniyede 3'ten 8'e çıkarır; `OPENALEX_MAILTO`/`OPENALEX_API_KEY` OpenAlex'e eklenir;
+   `SPRINGER_API_KEY` açık Springer/Nature/BMC makalelerinin XML'ini resmî API'den alır; `CORE_API_KEY` okunamayan
+   açık makaleleri CORE'daki arşiv kopyasından okur. Dosya kabuk betiği olarak çalıştırılmaz, yalnız bu beş anahtar
+   okunur (değerdeki tırnaklar atılır); değişince `partner-bul-ctl restart`. Hepsi boş bırakılabilir; tanımsız
+   katman sessizce atlanır. Anahtar alma: Springer https://dev.springernature.com , CORE https://core.ac.uk/services/api
+   (ikisi de ücretsiz; hesap kullanıcı tarafından açılır, değerler sohbete/depoya yazılmaz).
 6. `~/partner-bul/bin/partner-bul-ctl start`
 7. CyberPanel (yönetici): **Websites → ardek.selcuk.edu.tr → vHost Conf**, sona:
 
