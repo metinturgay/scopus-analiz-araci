@@ -32,10 +32,11 @@ Kaynak, kullanıcının kendi kurum hesabıyla Scopus'tan indirdiği CSV dışa 
 | `fulltext.py` | 3. sekme: OpenAlex açık erişim sorgusu, kibar indirici, PDF/XML/dergi sayfasından e-posta ayıklama ve yazara bağlama. Streamlit'e bağımlı değildir. |
 | `report.py` | Kişi listesinin süzülmesi (`build_people`), Excel (`to_excel`), siteler arası sıralama. Arayüz ve işçi ortak kullanır. |
 | `jobs.py`, `worker.py`, `mailer.py` | Sunucu modu: iş kuyruğu, arka plan işçisi, e-posta (aşağıda "Kurum sunucusu"). |
+| `completion.py` | Elle tamamlama: e-postayla gelen Excel + kaydedilen PDF'ler → güncel Excel (CSV gerekmez). |
 | `cache.py` | Ortak tam metin önbelleği (SQLite; yalnız kurum sunucusunda, aşağıda "Ortak önbellek"). |
 | `deploy/server/` | Sunucu betikleri (`partner-bul-ctl`, `partner-bul-watchdog`) ve kurulum/yayın kılavuzu (`README.md`). |
 | `tools/elsevier_api_test.py` | Elsevier API anahtarı erişim testi (aşağıda). |
-| `tests/test_*.py` | Uydurma verilerle birim testleri (parser, query, fulltext, server, cache, api_tool); ağ kullanmaz. |
+| `tests/test_*.py` | Uydurma verilerle birim testleri (parser, query, fulltext, server, cache, completion, api_tool); ağ kullanmaz. |
 | `.streamlit/config.toml` | Dosya başına yükleme sınırı (`maxUploadSize = 500` MB). |
 
 ## Çalışma mantığı (2. sekme)
@@ -129,6 +130,12 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
   indirici başına; sonuç postasında bırakılan siteler sayılarıyla yazılır). Gerekçe: 48.941 DOI'lik işte
   doi.org (1.897) ve ScienceDirect (1.398) makalelerinde başarı ~%6 iken saatler harcanıyordu. Bedeli bu
   sitelerdeki ~%6'lık kısım. Denenmeyen makale önbelleğe yazılmaz; sonraki iş yeniden dener.
+- **Elle tamamlama (2026-12-18):** okunamayan makaleler (sekmede ve Excel'in "Okunamayan Makaleler"
+  sayfasında) e-postası bilinmeyen yazar sayısına göre sıralıdır (`E-postasız Yazar`); Excel'de bağlantılar
+  tıklanır. Sunucu Excel'i gizli `_yazarlar` sayfasında bu makalelerin yazar listelerini taşır; 3. sekmedeki
+  "E-postayla gelen Excel'i tamamla" bölümü Excel + PDF'lerle, CSV yüklemeden yeni adresleri yazarlara bağlayıp
+  güncel Excel verir (`completion.py`; listede olan adres eklenmez, yeni satırlara kenar çubuğu ayarları
+  uygulanır). Ek 20 MB'ı aşarsa önce `_yazarlar` çıkarılır.
 - Paralellik siteler arasındadır (8 iş parçacığı, makaleler `_interleave_by_host` ile siteler arasında
   dağıtılır). Tek indirme 45 sn'yi aşarsa kesilir. Geçici hatalar ("bağlantı hatası", "zaman aşımı",
   "sunucu hatası", "PDF okunamadı") düğmeyle yeniden denenir; erişim reddi ve bot doğrulaması denenmez.
@@ -233,6 +240,7 @@ python tests/test_query.py
 python tests/test_fulltext.py
 python tests/test_server.py      # Excel'i geri okumak için openpyxl ister (yalnız test)
 python tests/test_cache.py
+python tests/test_completion.py  # openpyxl ister
 python -m doctest scopus_query.py
 ```
 

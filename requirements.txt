@@ -3,3 +3,4 @@ pandas
 xlsxwriter
 beautifulsoup4
 pypdfium2
+openpyxl  # e-postayla gelen Excel'i geri okumak (elle tamamlama)

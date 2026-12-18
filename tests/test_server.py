@@ -119,7 +119,7 @@ def test_process_sends_excel_with_fulltext_and_cleans_up():
         assert "Tam metinden gelen yeni e-posta: 1" in body and "otomatik okunamayan: 1" in body
         (att,) = list(msg.iter_attachments())
         sheets = pd.read_excel(io.BytesIO(att.get_content()), sheet_name=None)
-        assert set(sheets) == {"Kişiler", "Ülke Özeti", "Okunamayan Makaleler"}
+        assert set(sheets) == {"Kişiler", "Ülke Özeti", "Okunamayan Makaleler", "_yazarlar"}
         people = sheets["Kişiler"].set_index("E-posta")
         assert people.loc["fjgarcia@ual.es", "Kaynak"] == "Makale tam metni"
         assert people.loc["fjgarcia@ual.es", "Ülke"] == "Spain"

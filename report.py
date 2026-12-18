@@ -14,6 +14,13 @@ MODE_ALL = "Tüm dünya"
 MODE_NO_TR = "Tüm dünya (Türkiye hariç)"
 MODE_SELECT = "Ülke seçimi"
 
+PEOPLE_SHEET = "Kişiler"
+BLOCKED_SHEET = "Okunamayan Makaleler"
+AUTHOR_SHEET = "_yazarlar"  # gizli: okunamayan makalelerin yazar listeleri (Excel'le tamamlama için)
+AUTHOR_COLUMNS = ["DOI", "EID", "Title", "Year", "Authors", "Author full names", "Authors with affiliations"]
+_CELL_LIMIT = 32_000   # Excel hücre sınırı 32.767 karakter
+_URL_LIMIT = 2_000     # Excel bağlantı sınırı 2.079 karakter; sayfa başına 65.530 bağlantı
+
 
 def build_people(contacts: pd.DataFrame, f: dict) -> pd.DataFrame:
     """f: mode, selected (ülke adları), one_row, keep_corr_only."""
@@ -31,8 +38,10 @@ def build_people(contacts: pd.DataFrame, f: dict) -> pd.DataFrame:
     return sort_people(filtered.drop(columns=["EID"]))
 
 
-def to_excel(people: pd.DataFrame, blocked: pd.DataFrame | None = None) -> bytes:
-    """Kişiler + Ülke Özeti sayfaları; blocked verilirse "Okunamayan Makaleler" sayfası da eklenir."""
+def to_excel(people: pd.DataFrame, blocked: pd.DataFrame | None = None,
+             authors: pd.DataFrame | None = None) -> bytes:
+    """Kişiler + Ülke Özeti sayfaları; blocked verilirse "Okunamayan Makaleler" (bağlantılar tıklanır),
+    authors verilirse gizli "_yazarlar" sayfası da eklenir."""
     widths = {
         "Yazar Adı": 28, "Ad": 18, "Soyad": 18, "E-posta": 32, "Ülke": 16, "Kurum": 55,
         "Scopus Yazar ID": 16, "Scopus Profili": 30, "Eşleşme": 20, "Makale Sayısı": 13,
@@ -42,8 +51,8 @@ def to_excel(people: pd.DataFrame, blocked: pd.DataFrame | None = None) -> bytes
     output = io.BytesIO()
     options = {"strings_to_formulas": False, "strings_to_urls": False}
     with pd.ExcelWriter(output, engine="xlsxwriter", engine_kwargs={"options": options}) as writer:
-        people.to_excel(writer, index=False, sheet_name="Kişiler")
-        sheet = writer.sheets["Kişiler"]
+        people.to_excel(writer, index=False, sheet_name=PEOPLE_SHEET)
+        sheet = writer.sheets[PEOPLE_SHEET]
         for i, col in enumerate(people.columns):
             sheet.set_column(i, i, widths.get(col, 15))
         sheet.freeze_panes(1, 0)
@@ -57,11 +66,22 @@ def to_excel(people: pd.DataFrame, blocked: pd.DataFrame | None = None) -> bytes
         writer.sheets["Ülke Özeti"].set_column(1, 1, 12)
 
         if blocked is not None and len(blocked):
-            blocked.to_excel(writer, index=False, sheet_name="Okunamayan Makaleler")
-            sheet = writer.sheets["Okunamayan Makaleler"]
+            blocked.to_excel(writer, index=False, sheet_name=BLOCKED_SHEET)
+            sheet = writer.sheets[BLOCKED_SHEET]
             for i, col in enumerate(blocked.columns):
                 sheet.set_column(i, i, {"Bağlantı": 45, "Makale": 70, "Ayrıntı": 60}.get(col, 16))
             sheet.freeze_panes(1, 0)
+            sheet.autofilter(0, 0, len(blocked), len(blocked.columns) - 1)
+            if "Bağlantı" in blocked.columns:
+                col = list(blocked.columns).index("Bağlantı")
+                for r, url in enumerate(blocked["Bağlantı"].astype(str)[:65_000], start=1):
+                    if url.startswith("http") and len(url) <= _URL_LIMIT:
+                        sheet.write_url(r, col, url, string=url)
+        if authors is not None and len(authors):
+            table = authors.reindex(columns=AUTHOR_COLUMNS, fill_value="").fillna("").astype(str)
+            table = table.apply(lambda c: c.str.slice(0, _CELL_LIMIT))
+            table.to_excel(writer, index=False, sheet_name=AUTHOR_SHEET)
+            writer.sheets[AUTHOR_SHEET].hide()
     return output.getvalue()
 
 
@@ -99,6 +119,14 @@ def paper_scores(papers: pd.DataFrame, normalize) -> dict[str, int]:
         if doi:
             out[doi] = max(out.get(doi, 0), int(sc))
     return out
+
+
+def author_table(papers: pd.DataFrame, dois: set[str], normalize) -> pd.DataFrame:
+    """Verilen DOI'lerin yazar listeleri (gizli "_yazarlar" sayfası için)."""
+    if "DOI" not in papers.columns:
+        return pd.DataFrame(columns=AUTHOR_COLUMNS)
+    rows = papers[papers["DOI"].map(normalize).isin(dois)]
+    return rows.reindex(columns=AUTHOR_COLUMNS).drop_duplicates("DOI")
 
 
 def prioritize(dois: list[str], oa: dict, scores: dict[str, int]) -> list[str]:

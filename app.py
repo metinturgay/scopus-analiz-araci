@@ -32,6 +32,7 @@ from scopus_parser import (
     read_scopus_csv,
 )
 from cache import cached_lookup, open_cache
+from completion import NotAResultFile, complete, match_pdf, read_workbook
 from jobs import ALLOWED_DOMAIN, create_job, jobs_dir, queue_position, read_json, valid_recipient
 from report import MODE_ALL, MODE_NO_TR, MODE_SELECT, build_people, paper_scores, prioritize, to_excel
 from scopus_query import (
@@ -443,10 +444,76 @@ def _new_contacts(papers: pd.DataFrame, contacts: pd.DataFrame, results: dict, s
     return state["extra_rows"]
 
 
+def render_excel_completion(f: dict, expanded: bool) -> None:
+    """Sunucudan e-postayla gelen Excel'i, kaydedilen PDF'lerle tamamlar (CSV gerekmez)."""
+    with st.expander("E-postayla gelen Excel'i tamamla (CSV gerekmez)", expanded=expanded):
+        st.markdown(
+            "Sunucuda işlenen analizin Excel'indeki **Okunamayan Makaleler** sayfası, en çok yeni adres "
+            "verebilecek makaleler başta olacak şekilde sıralıdır. İlk satırlardaki bağlantıları tarayıcınızda "
+            "açıp PDF olarak kaydedin, sonra Excel'i ve PDF'leri buraya yükleyin. Yeni adresler **Kişiler** "
+            "sayfasına eklenir, tamamlanan makaleler listeden düşer. Excel ve PDF'ler yalnız bu işlem için "
+            "okunur, saklanmaz.")
+        st.caption(f"Yeni satırlara kenar çubuğundaki ülke ve liste ayarları uygulanır: {_filters_caption(f)}.")
+        book = st.file_uploader("Sonuç Excel'i (.xlsx)", type=["xlsx"], key="fill_excel")
+        if not book:
+            return
+        state = st.session_state.setdefault("excel_fill", {})
+        if state.get("file_id") != book.file_id:
+            state.clear()
+            try:
+                state.update(file_id=book.file_id, wb=read_workbook(book.getvalue()), results={}, pdf_done={})
+            except NotAResultFile as exc:
+                state.update(file_id=book.file_id, error=str(exc))
+        if state.get("error"):
+            st.error(state["error"])
+            return
+        wb = state["wb"]
+        st.write(f"Okunamayan makale: **{_fmt(len(wb['blocked']))}** · listedeki kişi: **{_fmt(len(wb['people']))}**")
+        pdfs = st.file_uploader("Makale PDF'leri", type=["pdf"], accept_multiple_files=True, key="fill_pdfs")
+        for pdf in pdfs or []:
+            if pdf.file_id in state["pdf_done"]:
+                continue
+            try:
+                doi, result, why = match_pdf(pdf.getvalue(), wb)
+            except Exception:  # noqa: BLE001 - bozuk ya da şifreli PDF
+                doi, result, why = "", None, "PDF okunamadı"
+            if result:
+                state["results"][doi] = result
+                if _shared_cache() is not None:
+                    _shared_cache().put_result(result)
+            state["pdf_done"][pdf.file_id] = (pdf.name, doi, why)
+        log = [state["pdf_done"][p.file_id] for p in pdfs or [] if p.file_id in state["pdf_done"]]
+        for name, doi, why in log:
+            if not doi:
+                st.warning(f"{name}: {why}")
+        if not state["results"]:
+            return
+        out_key = (tuple(sorted(state["results"])), f["mode"], tuple(sorted(f["selected"])), f["one_row"],
+                   f["keep_corr_only"])
+        if state.get("out_key") != out_key:  # Excel yalnız PDF'ler ya da ayarlar değişince yeniden üretilir
+            with st.spinner("Excel hazırlanıyor…"):
+                state["out"] = complete(wb, state["results"], f)
+            state["out_key"] = out_key
+        data, stats = state["out"]
+        st.success(f"{stats['pdf']} makale tamamlandı: {_fmt(stats['new_emails'])} yeni e-posta, listeye "
+                   f"{_fmt(stats['added_rows'])} satır eklendi. Okunamayan makale kaldı: {_fmt(stats['remaining'])}.")
+        st.download_button("Güncel Excel'i indir", data, file_name=book.name.replace(".xlsx", "") + "_tamamlandi.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           type="primary", key="fill_download")
+
+
+def _filters_caption(f: dict) -> str:
+    where = {MODE_SELECT: "seçilen ülkeler", MODE_NO_TR: "Türkiye hariç"}.get(f["mode"], "tüm dünya")
+    return where + ("; her e-posta tek satır" if f["one_row"] else "; her makale-e-posta çifti ayrı satır")
+
+
 def render_fulltext(data, f: dict) -> None:
     st.markdown(FULLTEXT_INTRO)
-    if not data or data["contacts"].empty:
-        st.info("Önce **2. CSV'yi yükle ve analiz et** sekmesinde Scopus dosyalarını yükleyin.")
+    no_data = not data or data["contacts"].empty
+    render_excel_completion(f, expanded=no_data)
+    if no_data:
+        st.info("Tarayıcıda okumak için önce **2. CSV'yi yükle ve analiz et** sekmesinde Scopus dosyalarını "
+                "yükleyin.")
         return
     papers, contacts = data["papers"], data["contacts"]
     if "DOI" not in papers.columns:
@@ -508,12 +575,15 @@ def render_fulltext(data, f: dict) -> None:
         blank = pd.Series("", index=papers.index)
         title_of = {normalize_doi(d): (t, y) for d, t, y in
                     zip(papers["DOI"], papers.get("Title", blank).fillna(""), papers.get("Year", blank).fillna(""))}
+        scores = state.setdefault("scores", paper_scores(papers, normalize_doi))
         table = pd.DataFrame([{
-            "Aç": r["link"], "Neden": reason_kind(r["note"]), "Yıl": title_of.get(r["doi"], ("", ""))[1],
-            "Makale": title_of.get(r["doi"], ("", ""))[0], "DOI": r["doi"], "Ayrıntı": r["note"],
-        } for r in blocked])
+            "E-postasız yazar": scores.get(r["doi"], 0), "Aç": r["link"], "Neden": reason_kind(r["note"]),
+            "Yıl": title_of.get(r["doi"], ("", ""))[1], "Makale": title_of.get(r["doi"], ("", ""))[0],
+            "DOI": r["doi"], "Ayrıntı": r["note"],
+        } for r in blocked]).sort_values("E-postasız yazar", ascending=False, kind="stable")
         st.write(f"**{_fmt(len(blocked))}** açık erişimli makale otomatik okunamadı. Bağlantıdan açın, PDF'i "
-                 "kaydedin ve aşağıya yükleyin (birden çok PDF'i aynı anda seçebilirsiniz).")
+                 "kaydedin ve aşağıya yükleyin (birden çok PDF'i aynı anda seçebilirsiniz). Liste, en çok yeni "
+                 "adres verebilecek makaleler (e-postası bilinmeyen yazar sayısı) başta olacak şekilde sıralıdır.")
         st.caption("Nedenler: " + ", ".join(f"{k} ({v})" for k, v in table["Neden"].value_counts().items()))
         retry = [r["doi"] for r in blocked if reason_kind(r["note"]) in RETRYABLE]
         if retry and not running and st.button(
@@ -526,6 +596,9 @@ def render_fulltext(data, f: dict) -> None:
             st.rerun()
         st.dataframe(table, hide_index=True, height=300, column_config={
             "Aç": st.column_config.LinkColumn("Aç", display_text="Makaleyi aç", width="small"),
+            "E-postasız yazar": st.column_config.NumberColumn(
+                "E-postasız yazar", width="small",
+                help="Scopus'ta e-postası bulunmayan yazar sayısı: makalenin verebileceği yeni adres sayısı."),
             "Makale": st.column_config.TextColumn("Makale", width="large"),
         })
     else:

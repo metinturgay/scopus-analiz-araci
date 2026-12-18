@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pandas as pd
 
+PUBLIC_URL = os.environ.get("PARTNER_PUBLIC_URL", "https://ardek.selcuk.edu.tr/partner-bul")
+
 from fulltext import (
     RETRYABLE, SOURCE_SCOPUS, ST_BLOCKED, ST_OK, PoliteFetcher, fulltext_contacts, lookup_open_access,
     normalize_doi, process_paper, reason_kind,
@@ -31,7 +33,7 @@ from fulltext import (
 from cache import cached_lookup, open_cache
 from jobs import ACTIVE, jobs_dir, list_jobs, read_json, update_meta, write_json
 from mailer import MailNotConfigured, MAX_ATTACHMENT, build_message, send
-from report import MODE_NO_TR, MODE_SELECT, build_people, paper_scores, prioritize, to_excel
+from report import MODE_NO_TR, MODE_SELECT, author_table, build_people, paper_scores, prioritize, to_excel
 from scopus_parser import combine_exports, extract_contacts, read_scopus_csv
 
 log = logging.getLogger("partner-bul")
@@ -111,14 +113,21 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
     return oa, results
 
 
+BLOCKED_COLUMNS = ["E-postasız Yazar", "Neden", "Bağlantı", "Yıl", "Makale", "DOI", "Ayrıntı"]
+
+
 def blocked_table(papers: pd.DataFrame, results: dict) -> pd.DataFrame:
+    """Okunamayan makaleler, en çok yeni adres verebilecekler (e-postası bilinmeyen yazar sayısı) önce."""
     blank = pd.Series("", index=papers.index)
     info = {normalize_doi(d): (t, y) for d, t, y in zip(
         papers.get("DOI", blank), papers.get("Title", blank).fillna(""), papers.get("Year", blank).fillna(""))}
-    rows = [{"Neden": reason_kind(r["note"]), "Bağlantı": r["link"], "Yıl": info.get(r["doi"], ("", ""))[1],
-             "Makale": info.get(r["doi"], ("", ""))[0], "DOI": r["doi"], "Ayrıntı": r["note"]}
+    scores = paper_scores(papers, normalize_doi)
+    rows = [{"E-postasız Yazar": scores.get(r["doi"], 0), "Neden": reason_kind(r["note"]), "Bağlantı": r["link"],
+             "Yıl": info.get(r["doi"], ("", ""))[1], "Makale": info.get(r["doi"], ("", ""))[0], "DOI": r["doi"],
+             "Ayrıntı": r["note"]}
             for r in results.values() if r["status"] == ST_BLOCKED]
-    return pd.DataFrame(rows, columns=["Neden", "Bağlantı", "Yıl", "Makale", "DOI", "Ayrıntı"])
+    table = pd.DataFrame(rows, columns=BLOCKED_COLUMNS)
+    return table.sort_values("E-postasız Yazar", ascending=False, kind="stable").reset_index(drop=True)
 
 
 def _filters_text(f: dict) -> str:
@@ -147,7 +156,7 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env")
              + (f" (dosyalar arası tekrar eden {_fmt(dropped)} makale bir kez sayıldı)" if dropped else ""),
              f"Scopus yazışma adreslerinden farklı e-posta: {_fmt(contacts['E-posta'].str.lower().nunique())}"]
 
-    blocked = None
+    blocked = authors = None
     combined = contacts
     if meta["fulltext"] and len(papers):
         cache = open_cache() if cache == "env" else cache
@@ -158,6 +167,7 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env")
         extra = fulltext_contacts(papers, results, contacts)
         combined = pd.concat([contacts.assign(Kaynak=SOURCE_SCOPUS), extra], ignore_index=True)
         blocked = blocked_table(papers, results)
+        authors = author_table(papers, set(blocked["DOI"]), normalize_doi)
         n_oa = sum(1 for v in oa.values() if v["is_oa"])
         n_ok = sum(1 for r in results.values() if r["status"] == ST_OK)
         n_cached = sum(1 for r in results.values() if r.get("cached"))
@@ -172,8 +182,11 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env")
 
     progress("Excel hazırlanıyor")
     people = build_people(combined, f)
-    data = to_excel(people, blocked)
+    data = to_excel(people, blocked, authors)
     note = ""
+    if len(data) > MAX_ATTACHMENT and authors is not None and len(authors):
+        data, note = to_excel(people, blocked), ("Ek çok büyük olduğu için yazar listeleri çıkarıldı; "
+                                                 "Excel'le tamamlama bu dosyada çalışmaz.")
     if len(data) > MAX_ATTACHMENT and blocked is not None and len(blocked):
         data, note = to_excel(people), "Ek çok büyük olduğu için 'Okunamayan Makaleler' sayfası çıkarıldı."
     if len(data) > MAX_ATTACHMENT and "Makaleler" in people.columns:
@@ -190,8 +203,13 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env")
         body += ["", "Okunamayan dosyalar:", *[f"- {p}" for p in problems]]
     if blocked is not None and len(blocked):
         body += ["", "'Okunamayan Makaleler' sayfasındaki açık erişimli makaleler yayıncının bot koruması ya da "
-                     "erişim kısıtı nedeniyle otomatik okunamadı. Bunları bağlantılarından açıp sitenin "
-                     "3. sekmesine PDF olarak yükleyerek tamamlayabilirsiniz."]
+                     "erişim kısıtı nedeniyle otomatik okunamadı. Sayfa, en çok yeni adres verebilecek makaleler "
+                     "(e-postası bilinmeyen yazar sayısı) başta olacak şekilde sıralıdır; ilk satırlarla başlamanız "
+                     "yeterli.",
+                 "Tamamlamak için: bağlantıları tarayıcınızda açıp PDF'leri kaydedin, sonra sitenin "
+                 f"({PUBLIC_URL}) 3. sekmesindeki 'E-postayla gelen Excel'i tamamla' bölümüne bu Excel'i ve "
+                 "PDF'leri yükleyin. CSV'leri yeniden yüklemeniz gerekmez; site yeni adresleri ekleyip güncel "
+                 "Excel'i verir."]
     if note:
         body += ["", note]
     body += ["", "Listedeki adresler kişisel veridir: tek tek iletişim için kullanın, toplu e-posta "
