@@ -68,6 +68,14 @@ def test_tab3_uses_24_threads_and_known_authors_from_cache():
         shutil.rmtree(root)
 
 
+def test_message_when_nothing_is_left_to_query():
+    from report import MODE_ALL, MODE_SELECT
+    assert "DOI yok" in app._nothing_to_query(0, True, {"mode": MODE_ALL, "selected": set()})
+    assert "en az bir ülke seçin" in app._nothing_to_query(5, True, {"mode": MODE_SELECT, "selected": set()})
+    msg = app._nothing_to_query(1234, True, {"mode": MODE_SELECT, "selected": {"Spain"}})
+    assert "Ön süzgeçten geçen makale yok: 1.234 makalenin" in msg and "düğmeyi kapatıp" in msg
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -423,6 +423,20 @@ def _handle_uploaded_pdfs(pdfs, papers: pd.DataFrame, state: dict) -> None:
         done[f.file_id] = (f.name, doi, f"{len(emails)} e-posta")
 
 
+def _nothing_to_query(n_all: int, prefilter: bool, f: dict) -> str:
+    """3. sekme: sorgulanacak makale yokken (henüz sorgu yapılmamışsa) gösterilecek bilgi."""
+    if not n_all:
+        return "Dosyalardaki makalelerin hiçbirinde DOI yok; açık erişim durumu sorgulanamaz."
+    if not prefilter:
+        return "Sorgulanacak makale yok."
+    if f["mode"] == MODE_SELECT and not f["selected"]:
+        return ("Kenar çubuğundan en az bir ülke seçin: ülke seçilmeden yalnız ülkesi belirsiz yazarı olan "
+                "makaleler sorgulanabilir, bu dosyalarda öyle makale yok.")
+    return (f"Ön süzgeçten geçen makale yok: {_fmt(n_all)} makalenin hiçbiri seçilen ölçütlerle yeni adres "
+            "veremez (nedenler yukarıda). Kenar çubuğundan ülke seçimini değiştirebilir ya da yukarıdaki "
+            "düğmeyi kapatıp tüm makaleleri sorgulayabilirsiniz.")
+
+
 def _known_authors(papers: pd.DataFrame, contacts: pd.DataFrame, state: dict) -> None:
     """E-postası bilinen yazar kimlikleri: aynı CSV'lerde (sorumlu yazar) ve kurum sunucusunda ortak önbellekte
     (önceki işler). Önbellekten gelenler kişi satırına çevrilir (ağ isteği yok)."""
@@ -605,6 +619,9 @@ def render_fulltext(data, f: dict) -> None:
             st.rerun()
         if first:
             return
+    if state["oa"] is None:  # hiç sorgu yapılmadı ve sorulacak makale yok: boş "0" metrikleri gösterme
+        st.info(_nothing_to_query(len(all_dois), prefilter, f))
+        return
 
     oa = state["oa"]
     results = dict(state["results"])  # arka plan işi yazarken sabit bir kopya üzerinden çalış
