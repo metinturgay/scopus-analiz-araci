@@ -265,6 +265,13 @@ lookup_open_access (pmid de saklanır: OpenAlex ids.pmid, yoksa NCBI idconv)
        author_email'e (2 yıl), adresi çıkmayan ORCID/OpenAlex kimlikleri `seen` tablosuna (30 gün) yazılır.
 ```
 
+- **Eski engel kaydı (`usable_cached`):** önbellekten gelen 30 günlük ST_BLOCKED kaydı, oa bilgisinde artık
+  `pmc_emails` ya da `springer_emails` doluysa kullanılmaz; makale yeniden işlenir (ağ isteği yok), ST_OK olur ve
+  önbellek güncellenir. Yoksa sonradan eklenen Springer anahtarının bulduğu adresler eski kayıt yüzünden atlanırdı.
+  Boş liste ([]) yeni adres getirmediği için eski kayıt kalır. İşçi ve 3. sekme aynı kuralı kullanır.
+- **Kırpılan yazar sorgusu:** 25 yazarlık OpenAlex sorgusu 200 makalede kırpılırsa (`meta.count` > dönen), 3 makalesi
+  çıkmayan yazarlar ikiye bölünerek, en sonunda tek tek yeniden sorulur; tek başına da kırpık kalan ya da isteği
+  düşen yazar `seen`'e yazılmaz (30 gün dışlanmasın). PMC partileri arasında da durdurma denetimi yapılır.
 - Kaynak sütunu artık katmanı gösterir: "PubMed Central XML", "PubMed üstverisi", "Springer OpenAccess XML",
   "CORE tam metni"; PDF/dergi sayfası yine "Makale tam metni". İki çapraz eşleşme `TRUSTED_MATCHES` içindedir
   (yazar kimliği haritasına girer) ama `_MATCH_RANK`'te Scopus satırlarından ve tam metin eşleşmesinden sonra gelir.

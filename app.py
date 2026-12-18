@@ -24,6 +24,7 @@ from fulltext import (
     process_paper,
     read_uploaded_pdf,
     reason_kind,
+    usable_cached,
 )
 from scopus_parser import (
     ALL_COUNTRIES,
@@ -644,7 +645,7 @@ def render_fulltext(data, f: dict) -> None:
             state["oa"] = {**(state["oa"] or {}), **found}
             state["asked"].update(to_ask)
             if cache is not None:
-                hits = cache.get_results([d for d in to_ask if needs_reading(found.get(d))])
+                hits = usable_cached(cache.get_results([d for d in to_ask if needs_reading(found.get(d))]), found)
                 state["results"].update(hits)
                 state["from_cache"] = state.get("from_cache", 0) + len(hits)
                 _save_known_authors(cache, contacts)
@@ -692,7 +693,7 @@ def render_fulltext(data, f: dict) -> None:
     hidden = 0
     if blocked and "DOI" in papers.columns:  # hedef yazarlarının hepsinin adresi başka yoldan bulunduysa gizlenir
         enriched = state.get("enriched")
-        key = (state.get("extra_rev"), 0 if enriched is None else len(enriched), len(blocked), str(f))
+        key = (state.get("extra_rev"), state.get("enriched_rev", 0), len(blocked), str(f))
         if state.get("blocked_keep", (None,))[0] != key:  # büyük veride her yenilemede baştan hesaplanmasın
             known_now = set(known_ids)
             for rows in (state.get("extra_rows"), enriched):
@@ -807,6 +808,7 @@ def _render_author_search(papers: pd.DataFrame, f: dict, state: dict, extra: pd.
     rows, stats = enrich_authors(papers, f, frozenset(known), so_far, REAL_NET, _shared_cache(),
                                  progress=lambda text: status.caption(text), limit=MAX_TARGETS_BROWSER)
     state["enriched"], state["enriched_stats"] = rows, stats
+    state["enriched_rev"] = state.get("enriched_rev", 0) + 1  # her aramada artar: aynı sayıda satır da yeni sonuçtur
     st.rerun()
 
 
@@ -831,7 +833,7 @@ def _render_results(data, f: dict, state: dict, results: dict, extra: pd.DataFra
     if f["mode"] == MODE_SELECT and not f["selected"]:
         st.info("Kenar çubuğundan en az bir ülke seçin.")
         return
-    people = people_for("fulltext", (data["key"], only_new, rev, 0 if state.get("enriched") is None else len(state["enriched"])), lambda: extra if only_new else pd.concat(
+    people = people_for("fulltext", (data["key"], only_new, rev, state.get("enriched_rev", 0)), lambda: extra if only_new else pd.concat(
         [contacts.assign(Kaynak=SOURCE_SCOPUS), extra], ignore_index=True), f)
     if people.empty:
         st.warning("Seçilen ölçütlere uyan kişi bulunamadı.")

@@ -85,6 +85,35 @@ def test_file_table_lists_reached_files_with_paper_counts():
     assert after["Makale"].tolist() == ["12.345", "okunamadı"]
 
 
+def test_author_search_bumps_revision_even_with_same_row_count():
+    """people_for anahtarı satır sayısına değil sayaca bağlı: aynı sayıda farklı satır da listeyi yeniler."""
+    import types
+
+    import pandas as pd
+    calls = []
+    fake_st = types.SimpleNamespace(
+        subheader=lambda *a, **k: None, caption=lambda *a, **k: None, button=lambda *a, **k: True,
+        empty=lambda: types.SimpleNamespace(caption=lambda *a, **k: None), rerun=lambda: None)
+
+    def fake_enrich(papers, f, known, so_far, net, cache, progress=None, limit=None):
+        calls.append(limit)
+        rows = pd.DataFrame({"E-posta": [f"kisi{len(calls)}@uni.edu"], "Scopus Yazar ID": ["9"]})
+        return rows, {"hedef": 1, "orcid": 1, "cross": 0, "not": ""}
+
+    real = app.st, app.enrich_authors, app._shared_cache
+    app.st, app.enrich_authors, app._shared_cache = fake_st, fake_enrich, lambda: None
+    try:
+        state = {"listed": pd.DataFrame({"E-posta": ["a@b.edu"]}), "known_ids": frozenset()}
+        f = {"mode": app.MODE_ALL, "selected": set(), "one_row": True, "keep_corr_only": True}
+        app._render_author_search(pd.DataFrame(), f, state, pd.DataFrame(columns=["E-posta"]))
+        first = state["enriched_rev"]
+        app._render_author_search(pd.DataFrame(), f, state, pd.DataFrame(columns=["E-posta"]))
+        assert (first, state["enriched_rev"]) == (1, 2) and len(state["enriched"]) == 1
+        assert calls == [app.MAX_TARGETS_BROWSER] * 2
+    finally:
+        app.st, app.enrich_authors, app._shared_cache = real
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

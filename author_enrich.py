@@ -231,13 +231,17 @@ def orcid_step(targets: list[dict], net: Net = REAL_NET, seen: set | None = None
 # C) Yazarın diğer açık yayınları
 # --------------------------------------------------------------------------- #
 
-def other_works(group: list[str], net: Net = REAL_NET, since: int | None = None) -> list[dict]:
-    """Bu OpenAlex yazarlarının PubMed'li makaleleri (en yeni önce; tek istek, en çok 200)."""
+def other_works(group: list[str], net: Net = REAL_NET, since: int | None = None) -> tuple[list[dict], int]:
+    """Bu OpenAlex yazarlarının PubMed'li makaleleri (en yeni önce; tek istek, en çok 200) ve toplam sayı
+    (`meta.count`). Toplam dönen listeden büyükse sonuç kırpılmıştır."""
     since = since or (time.gmtime().tm_year - CROSS_YEARS)
     q = _openalex_query({"filter": f"author.id:{'|'.join(group)},has_pmid:true,from_publication_date:{since}-01-01",
                          "select": "doi,ids,authorships,publication_date", "sort": "publication_date:desc",
                          "per-page": "200"})
-    return net.get_json(f"{OPENALEX}?{urllib.parse.urlencode(q)}").get("results", [])
+    data = net.get_json(f"{OPENALEX}?{urllib.parse.urlencode(q)}") or {}
+    works = data.get("results") or []
+    count = (data.get("meta") or {}).get("count")
+    return works, count if isinstance(count, int) else len(works)
 
 
 def _owner_email(target: dict, emails, taken: set) -> str:
@@ -248,38 +252,59 @@ def _owner_email(target: dict, emails, taken: set) -> str:
 
 def cross_step(targets: list[dict], exclude_dois: set, net: Net = REAL_NET, seen: set | None = None,
                taken: set | None = None, check=None, progress=None) -> tuple[dict[str, str], list[str]]:
-    """{yazar kimliği: e-posta}, adresi çıkmayan OpenAlex yazar kimlikleri."""
+    """{yazar kimliği: e-posta}, adresi çıkmayan OpenAlex yazar kimlikleri (30 gün yeniden sorulmaz).
+
+    Üretken yazarların 25'lik grubunda sonuç 200'de kırpılabilir: son yayını daha eski olan yazar ilk 200'e girmez.
+    Kırpılan sorguda CROSS_PER_AUTHOR makalesi çıkmayan yazarlar ikiye bölünerek (en sonunda tek tek) yeniden
+    sorulur. Tek başına bile kırpık kalan ya da isteği düşen yazar "adresi yok" sayılmaz (seen'e yazılmaz)."""
     todo = [t for t in targets if t.get("oa_id") and t["oa_id"] not in (seen or set())]
     taken = taken or set()
     limiter = RateLimiter(1 / OPENALEX_RATE)
+
+    def pick(t: dict, works: list[dict]) -> list[dict]:
+        chosen = []
+        for w in works:
+            if normalize_doi(w.get("doi")) in exclude_dois:
+                continue
+            mine = [au for au in w.get("authorships") or []
+                    if _short((au.get("author") or {}).get("id"), _OPENALEX_ID_RE) == t["oa_id"]]
+            # OpenAlex'in yazar ayrıştırması yanılabilir: o makalede de adı aynı olmalı
+            if len(mine) != 1 or not any(name_matches(t, n) for n in _authorship_names(mine[0])):
+                continue
+            ids = w.get("ids") or {}
+            pmid = re.sub(r"\D", "", str(ids.get("pmid") or ""))
+            pmcid = _pmcid_in(str(ids.get("pmcid") or ""))
+            if pmid or pmcid:
+                chosen.append({"pmid": pmid, "pmcid": pmcid})
+            if len(chosen) >= CROSS_PER_AUTHOR:
+                break
+        return chosen
+
     picks: dict[str, list[dict]] = {}  # yazar kimliği -> seçilen makaleler (pmid, pmcid)
+    partial: set[str] = set()          # sonucu eksik kalan yazarlar: seen'e yazılmaz
     for i in range(0, len(todo), CROSS_GROUP):
-        if check:
-            check()
-        group = todo[i:i + CROSS_GROUP]
-        limiter.wait()
-        try:
-            works = other_works([t["oa_id"] for t in group], net)
-        except Exception:  # noqa: BLE001
-            continue
-        for t in group:
-            chosen = []
-            for w in works:
-                if normalize_doi(w.get("doi")) in exclude_dois:
-                    continue
-                mine = [au for au in w.get("authorships") or []
-                        if _short((au.get("author") or {}).get("id"), _OPENALEX_ID_RE) == t["oa_id"]]
-                # OpenAlex'in yazar ayrıştırması yanılabilir: o makalede de adı aynı olmalı
-                if len(mine) != 1 or not any(name_matches(t, n) for n in _authorship_names(mine[0])):
-                    continue
-                ids = w.get("ids") or {}
-                pmid = re.sub(r"\D", "", str(ids.get("pmid") or ""))
-                pmcid = _pmcid_in(str(ids.get("pmcid") or ""))
-                if pmid or pmcid:
-                    chosen.append({"pmid": pmid, "pmcid": pmcid})
-                if len(chosen) >= CROSS_PER_AUTHOR:
-                    break
-            picks[t["id"]] = chosen
+        stack = [todo[i:i + CROSS_GROUP]]
+        while stack:
+            if check:
+                check()
+            group = stack.pop()
+            limiter.wait()
+            try:
+                works, count = other_works([t["oa_id"] for t in group], net)
+            except Exception:  # noqa: BLE001
+                partial.update(t["id"] for t in group)
+                continue
+            short = []
+            for t in group:
+                picks[t["id"]] = pick(t, works)  # daha küçük grupla yeniden sorulursa üzerine yazılır
+                partial.discard(t["id"])
+                if count > len(works) and len(picks[t["id"]]) < CROSS_PER_AUTHOR:
+                    short.append(t)
+            if len(short) > 1 or (short and len(group) > 1):
+                half = (len(short) + 1) // 2
+                stack += [x for x in (short[half:], short[:half]) if x]
+            elif short:  # tek yazar, tek başına da 200'den fazla makale: elde olanla yetinilir
+                partial.add(short[0]["id"])
         if progress:
             progress(min(i + CROSS_GROUP, len(todo)), len(todo))
     by_id = {t["id"]: t for t in todo}
@@ -293,7 +318,8 @@ def cross_step(targets: list[dict], exclude_dois: set, net: Net = REAL_NET, seen
                 break
     rest = {p["pmcid"] for aid, ps in picks.items() if aid not in found for p in ps if p["pmcid"]}
     if rest:
-        pmc = fetch_pmc_emails(rest, get_bytes=lambda url, data=None: net.get_bytes(url, data=data))
+        pmc = fetch_pmc_emails(rest, get_bytes=lambda url, data=None: net.get_bytes(url, data=data),
+                               progress=(lambda d, t: check()) if check else None)  # SIGTERM'de partiler arası durur
         for aid, ps in picks.items():
             if aid in found:
                 continue
@@ -302,7 +328,7 @@ def cross_step(targets: list[dict], exclude_dois: set, net: Net = REAL_NET, seen
                 if email:
                     found[aid] = email
                     break
-    empty = [by_id[aid]["oa_id"] for aid in picks if aid not in found]
+    empty = [by_id[aid]["oa_id"] for aid in picks if aid not in found and aid not in partial]
     return found, empty
 
 

@@ -550,6 +550,38 @@ def test_enrich_option_is_stored_and_can_be_turned_off():
         shutil.rmtree(root)
 
 
+def test_old_blocked_cache_entry_does_not_hide_new_springer_addresses():
+    """30 günlük "engellendi" önbellek kaydı, sonradan Springer XML'inden adres gelince yerini ST_OK'e bırakır."""
+    from cache import FulltextCache
+    from fulltext import ST_BLOCKED, ST_OK
+    root = _new_root()
+    try:
+        cache = FulltextCache(root / "cache" / "fulltext.sqlite")
+        cache.put_results([{"doi": "10.1000/abc.3", "status": ST_BLOCKED, "source": "", "emails": [],
+                            "note": "PDF: bot doğrulaması", "link": ""}])
+        oa = {**OA, "10.1000/abc.3": dict(OA["10.1000/abc.3"],
+                                          springer_emails=[["jin.park@snu.ac.kr", "Park, Jin"]])}
+        meta = _job(root / "jobs")
+        outbox, fetcher = Outbox(), FakeFetcher()
+        assert worker.process(root / "jobs" / meta["id"], fetcher=fetcher, lookup=lambda d, **k: oa, sender=outbox,
+                              cache=cache) == "done"
+        assert not any("abc.3" in u or "/3.pdf" in u for u in fetcher.calls)   # Springer XML yeterli: indirme yok
+        sheets = pd.read_excel(io.BytesIO(next(outbox[0].iter_attachments()).get_content()), sheet_name=None)
+        people = sheets["Kişiler"].set_index("E-posta")
+        assert people.loc["jin.park@snu.ac.kr", "Kaynak"] == "Springer OpenAccess XML"
+        stored = cache.get_results(["10.1000/abc.3"])["10.1000/abc.3"]
+        assert stored["status"] == ST_OK and stored["emails"] == [("jin.park@snu.ac.kr", "Park, Jin")]  # güncellendi
+        # Springer'de adres yoksa eski engel kaydı geçerli kalır (makale yeniden indirilmez)
+        cache.put_results([{"doi": "10.1000/abc.3", "status": ST_BLOCKED, "source": "", "emails": [], "note": "403",
+                            "link": ""}])
+        from fulltext import usable_cached
+        hits = cache.get_results(["10.1000/abc.3"])
+        assert usable_cached(hits, {"10.1000/abc.3": dict(OA["10.1000/abc.3"], springer_emails=[])}) == hits
+        assert usable_cached(hits, {"10.1000/abc.3": dict(OA["10.1000/abc.3"], pmc_emails=[["a@b.edu", ""]])}) == {}
+    finally:
+        shutil.rmtree(root)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):

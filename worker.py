@@ -32,7 +32,7 @@ from author_enrich import enrich_authors
 from fulltext import (
     RETRYABLE, SOURCE_CORE, SOURCE_CROSS, SOURCE_FULLTEXT, SOURCE_ORCID, SOURCE_PMC, SOURCE_PREVIOUS, SOURCE_PUBMED,
     SOURCE_SCOPUS, SOURCE_SPRINGER, SOURCE_UPLOAD, ST_BLOCKED, ST_OK, PoliteFetcher, author_ids, fulltext_contacts,
-    lookup_open_access, needs_reading, normalize_doi, previous_author_contacts, process_paper, reason_kind,
+    lookup_open_access, needs_reading, normalize_doi, usable_cached, previous_author_contacts, process_paper, reason_kind,
 )
 from sources import REAL_NET, add_metadata_emails, add_oa_layers, apply_core
 from cache import cached_lookup, open_cache
@@ -122,7 +122,8 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
     results = read_json(job_dir / "results.json", {})
     if cache is not None:  # daha önce (başka işte ya da başka kullanıcıda) okunmuş makaleler yeniden okunmaz
         cache.put_results(results.values())  # yarıda kalıp sürdürülen işin okudukları da saklanır
-        results.update(cache.get_results([d for d in dois if needs_reading(oa.get(d)) and d not in results]))
+        hits = cache.get_results([d for d in dois if needs_reading(oa.get(d)) and d not in results])
+        results.update(usable_cached(hits, oa))  # eski engel kaydı yeni PMC/Springer adresini gölgelemesin
 
     def run(todo: list[str], label: str) -> None:
         if not todo:

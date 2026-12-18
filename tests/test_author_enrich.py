@@ -1,6 +1,7 @@
 """Yazar odaklı çapraz zenginleştirme testleri (author_enrich.py). Uydurma veri, ağ yok: sahte Net.
 Çalıştırma: python tests/test_author_enrich.py"""
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -184,6 +185,87 @@ def test_nothing_to_do_without_targets():
     net = FakeNet()
     rows, stats = ae.enrich_authors(PAPERS, WORLD, frozenset({"4", "5", "6", "7", "8", "9"}), _contacts(), net)
     assert len(rows) == 0 and stats["hedef"] == 0 and net.calls == []
+
+
+def _work(oa_id, name, pmid="", pmcid="", doi=None):
+    return {"doi": doi or f"https://doi.org/10.3000/{oa_id}.{pmid or pmcid}",
+            "ids": {k: v for k, v in (("pmid", pmid and f"https://pubmed.ncbi.nlm.nih.gov/{pmid}"),
+                                      ("pmcid", pmcid and f"https://www.ncbi.nlm.nih.gov/pmc/articles/{pmcid}")) if v},
+            "authorships": [{"author": {"id": f"https://openalex.org/{oa_id}", "display_name": name}}]}
+
+
+class TruncNet:
+    """25'lik grup sorgusu 200'de kırpılır: üretken Bianchi ilk sayfayı doldurur, Kaya ve Smith ilk 200'e girmez."""
+    PUBMED = (b"<PubmedArticleSet>"
+              b"<PubmedArticle><MedlineCitation><PMID>901</PMID><Article><AuthorList><Author><LastName>Bianchi"
+              b"</LastName><ForeName>Anna</ForeName><AffiliationInfo><Affiliation>Padova. anna.bianchi@unipd.it"
+              b"</Affiliation></AffiliationInfo></Author></AuthorList></Article></MedlineCitation></PubmedArticle>"
+              b"<PubmedArticle><MedlineCitation><PMID>904</PMID><Article><AuthorList><Author><LastName>Kaya"
+              b"</LastName><ForeName>Ayse</ForeName><AffiliationInfo><Affiliation>Konya. akaya@selcuk.edu.tr"
+              b"</Affiliation></AffiliationInfo></Author></AuthorList></Article></MedlineCitation></PubmedArticle>"
+              b"</PubmedArticleSet>")
+
+    def __init__(self):
+        self.queries = []
+
+    def get_json(self, url, headers=None, timeout=60):
+        ids = re.search(r"author\.id:([A\d|]+)", urllib.parse.unquote(url)).group(1).split("|")
+        self.queries.append(ids)
+        if ids == ["A8"]:                      # tek başına da 300 makale: kırpık kalır
+            return {"meta": {"count": 300}, "results": [_work("A8", "John Smith", doi="https://doi.org/10.3000/x")]}
+        if ids == ["A7"]:
+            return {"meta": {"count": 1}, "results": [_work("A7", "Ayşe Kaya", pmid="904")]}
+        if "A4" in ids:                        # ilk 200: yalnız Bianchi'nin en yeni makaleleri
+            return {"meta": {"count": 412}, "results": [_work("A4", "Anna Bianchi", pmid=p) for p in ("901", "902", "903")]}
+        raise AssertionError(ids)
+
+    def get_bytes(self, url, data=None, headers=None, timeout=90):
+        return self.PUBMED
+
+
+TARGETS = [{"id": "7", "surname": "Bianchi", "given": "Anna", "initials": "A.", "oa_id": "A4"},
+           {"id": "9", "surname": "Kaya", "given": "Ayşe", "initials": "A.", "oa_id": "A7"},
+           {"id": "8", "surname": "Smith", "given": "John", "initials": "J.", "oa_id": "A8"}]
+
+
+def test_truncated_group_is_requeried_in_smaller_groups():
+    net = TruncNet()
+    found, empty = ae.cross_step(TARGETS, set(), net)
+    assert net.queries == [["A4", "A7", "A8"], ["A7"], ["A8"]]       # kırpılınca eksik kalanlar ayrı ayrı
+    assert found == {"7": "anna.bianchi@unipd.it", "9": "akaya@selcuk.edu.tr"}
+    assert empty == []                                                # kırpık kalan Smith 30 gün dışlanmaz
+
+
+def test_works_count_falls_back_to_result_length():
+    class Net:
+        def get_json(self, url, headers=None, timeout=60):
+            return {"results": [_work("A1", "X Y", pmid="1")]}       # meta yok: kırpılmamış sayılır
+    assert ae.other_works(["A1"], Net()) == ([_work("A1", "X Y", pmid="1")], 1)
+
+
+def test_cross_step_stops_cleanly_between_pmc_batches():
+    class Stop(Exception):
+        pass
+
+    class PmcNet(TruncNet):
+        def get_json(self, url, headers=None, timeout=60):
+            return {"meta": {"count": 1}, "results": [_work("A7", "Ayşe Kaya", pmcid="PMC77")]}
+
+        def get_bytes(self, url, data=None, headers=None, timeout=90):
+            return b"<pmc-articleset></pmc-articleset>"
+
+    calls = []
+
+    def check():
+        calls.append(1)
+        if len(calls) > 1:                      # OpenAlex grubundan sonra, PMC partisi bitince
+            raise Stop()
+    try:
+        ae.cross_step(TARGETS[1:2], set(), PmcNet(), check=check)
+        raise AssertionError("durmadı")
+    except Stop:
+        pass
+    assert len(calls) == 2
 
 
 if __name__ == "__main__":

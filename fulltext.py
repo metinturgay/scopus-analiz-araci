@@ -884,6 +884,18 @@ def browser_link(doi: str, info: dict | None) -> str:
     return f"https://doi.org/{doi}" if doi else ""
 
 
+def usable_cached(hits: dict[str, dict], oa: dict[str, dict]) -> dict[str, dict]:
+    """Önbellekten gelen sonuçlardan hâlâ geçerli olanlar.
+
+    30 günlük "engellendi" kaydı, makale için artık ağ isteği gerektirmeyen bir adres kaynağı (PMC ya da Springer
+    XML'inde e-posta) varsa atılır: makale yeniden işlenir, ST_OK olur ve önbellekteki kayıt güncellenir. Yoksa
+    örn. sonradan eklenen SPRINGER_API_KEY'in bulduğu adresler eski engel kaydı yüzünden hiç kullanılmazdı."""
+    def stale(doi, res):
+        info = oa.get(doi) or {}
+        return res.get("status") == ST_BLOCKED and bool(info.get("pmc_emails") or info.get("springer_emails"))
+    return {d: r for d, r in hits.items() if not stale(d, r)}
+
+
 def needs_reading(info: dict | None) -> bool:
     """İşlenecek makale: açık erişimli ya da (kapalı olsa da) PubMed üstverisinde yazar e-postası olan.
     Kapalı makalede hiçbir şey indirilmez; process_paper yalnız üstverideki adresleri döndürür."""
