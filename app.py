@@ -578,6 +578,11 @@ def _render_results(data, f: dict, state: dict, results: dict, extra: pd.DataFra
 # Arayüz
 # --------------------------------------------------------------------------- #
 
+LOGIN_STEP = """
+**Önce:** [Scopus](https://www.scopus.com)'a kampüs ağından ya da üniversitenin VPN'iyle girin ve aramanızı
+yapın. Aramayı **1. Scopus'ta ara** sekmesinde de hazırlayabilirsiniz. Sonra:
+"""
+
 EXPORT_STEPS = """
 1. Scopus sonuç sayfasında listenin üstündeki **All** kutusundan **Select all** seçin.
 2. **Export → CSV** seçin.
@@ -669,6 +674,8 @@ with tab_analyse:
         "Scopus CSV dosyalarını seçin ya da buraya sürükleyin. Birden çok dosyayı aynı anda seçebilir "
         "ya da sonradan ekleyebilirsiniz; hepsi birlikte analiz edilir.",
         type=["csv"], accept_multiple_files=True)
+    with st.expander("Scopus'tan CSV nasıl indirilir? (adım adım)", expanded=not uploaded):
+        st.markdown(LOGIN_STEP + EXPORT_STEPS)
     data = None
     if uploaded:
         files_key = tuple((f.name, f.size, f.file_id) for f in uploaded)

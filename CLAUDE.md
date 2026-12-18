@@ -159,7 +159,14 @@ tarayıcı kapansa da `worker.py` işi yürütür, tam Excel (Kişiler, Ülke Ö
   `/partner-bul/_stcore/stream`). Süreçler `ardek4026` kullanıcısıyla, `~/partner-bul/{app,venv,jobs,logs,run,bin}`.
   Yönetim: `~/partner-bul/bin/partner-bul-ctl start|stop|restart|status [web|worker]`; bekçi
   `partner-bul-watchdog` CyberPanel Cron Jobs'tan her 5 dk (ardekstats sitesi altında; `run/watchdog.last`
-  son çalışmayı gösterir). Kod şimdilik `scp` ile kopyalanır (app/ ve bin/); güncellemede `partner-bul-ctl restart`.
+  son çalışmayı gösterir).
+- **Güncelleme GitHub'dan:** `~/partner-bul/app` depo kopyasıdır (herkese açık depo, anahtar yok).
+  `partner-bul-ctl update` `origin/main`'i çeker; değişiklik varsa `requirements.txt` değiştiyse paketleri
+  kurar, `deploy/server/*` betiklerini `bin/`'e kopyalar, web ve işçiyi yeniden başlatır (süren iş kaldığı
+  yerden sürer; yalnız açık erişim sorgusu sırasında yeniden başlatma o sorguyu baştan yaptırır).
+  `logs/update.log` geçmişi tutar. Sunucuda elle değişiklik varsa güncelleme durur. `run/auto-update`
+  dosyası varsa bekçi her çalışmasında güncellemeyi dener (push = canlıya alma); bekçi cron'dan çalışmadıkça
+  bu da çalışmaz.
 - E-posta: **kimlik doğrulamalı SMTP** (posta.selcuk.edu.tr:587, STARTTLS). Sunucunun kendi postfix'i
   KULLANILAMAZ: mailgateway.selcuk.edu.tr bu IP'yi reddediyor (`550 … blocked using TrendAI Email Reputation
   Services`, 18.12.2026; ters DNS de yok) ve sendmail reddi sonradan bildirdiği için posta sessizce kaybolur.

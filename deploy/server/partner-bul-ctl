@@ -1,6 +1,8 @@
 #!/bin/bash
 # Uluslararası Partner Bulucu (kurum sunucusu) denetimi.
 #   partner-bul-ctl start|stop|restart|status [web|worker]   (bileşen verilmezse ikisi de)
+#   partner-bul-ctl update   GitHub'dan (main) çeker; değişiklik varsa paketleri ve betikleri günceller,
+#                            ikisini de yeniden başlatır. Süren iş kaldığı yerden devam eder.
 # web: Streamlit (127.0.0.1:8501, yol /partner-bul; dışarıya OpenLiteSpeed vekil bağlamıyla açılır)
 # worker: e-postayla teslim edilen işleri yürüten işçi (worker.py)
 # "stop" elle durdurma işareti bırakır; bekçi bu bileşene dokunmaz. "start" işareti kaldırır.
@@ -58,7 +60,34 @@ status_one() {
   else echo "$c: çalışmıyor"; fi
 }
 
+REPO_URL="https://github.com/metinturgay/scopus-analiz-araci.git"  # herkese açık; anahtar gerekmez
+
+update() {
+  cd "$APP"
+  [[ -d .git ]] || { echo "$APP bir git deposu değil" >&2; return 1; }
+  if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
+    echo "sunucudaki kodda elle değişiklik var; güncelleme yapılmadı (git -C $APP status)" >&2; return 1
+  fi
+  git fetch -q origin main || { echo "GitHub'a ulaşılamadı" >&2; return 1; }
+  local old new
+  old=$(git rev-parse HEAD); new=$(git rev-parse origin/main)
+  if [[ $old == "$new" ]]; then echo "güncel (${old:0:7})"; return 0; fi
+  local req_changed
+  req_changed=$(git diff --name-only "$old" "$new" -- requirements.txt)
+  git reset -q --hard "$new"
+  if [[ -n $req_changed ]]; then
+    "$ROOT/venv/bin/pip" install -q -r requirements.txt || { echo "paket kurulumu başarısız" >&2; return 1; }
+  fi
+  for f in partner-bul-ctl partner-bul-watchdog; do
+    install -m 755 "deploy/server/$f" "$ROOT/bin/$f.new" && mv "$ROOT/bin/$f.new" "$ROOT/bin/$f"
+  done
+  echo "[$(date -u '+%F %T') UTC] ${old:0:7} -> ${new:0:7} $(git log -1 --format=%s)" >>"$LOGS/update.log"
+  echo "güncellendi: ${old:0:7} -> ${new:0:7}"
+  exec "$ROOT/bin/partner-bul-ctl" restart  # yeni betikle yeniden başlat
+}
+
 cmd=${1:-status}
+if [[ $cmd == update ]]; then update; exit $?; fi
 parts=${2:-"web worker"}
 for c in $parts; do
   case $cmd in
@@ -66,10 +95,11 @@ for c in $parts; do
     stop) stop_one "$c" ;;
     restart) stop_one "$c"; start_one "$c" ;;
     status) status_one "$c" ;;
-    *) echo "kullanım: $0 start|stop|restart|status [web|worker]" >&2; exit 2 ;;
+    *) echo "kullanım: $0 start|stop|restart|status [web|worker] | update" >&2; exit 2 ;;
   esac
 done
 if [[ $cmd == status ]]; then
   printf "sağlık: "; curl -s -m 5 "http://127.0.0.1:$PORT/$BASE/_stcore/health" || echo "yanıt yok"; echo
   printf "kuyruk: "; ls "$PARTNER_JOBS_DIR" 2>/dev/null | grep -vc '^\.' || true
+  [[ -d $APP/.git ]] && echo "sürüm: $(git -C "$APP" log -1 --format='%h %s (%cd)' --date=short)"
 fi

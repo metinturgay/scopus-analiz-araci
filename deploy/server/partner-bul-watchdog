@@ -1,6 +1,7 @@
 #!/bin/bash
 # Partner Bulucu bekçisi: CyberPanel Cron Jobs her 5 dakikada bir çağırır.
 #   */5 * * * * /home/ardekstats.selcuk.edu.tr/partner-bul/bin/partner-bul-watchdog
+# run/auto-update dosyası varsa GitHub'daki yeni sürümü kendiliğinden kurar (push = canlıya alma).
 # Çalışmayan bileşeni başlatır (elle durdurulana dokunmaz). Web yanıt vermiyorsa art arda ikinci
 # denetimde yeniden başlatır. Yalnız bir şey yaptığında logs/watchdog.log'a yazar. Günlükler 20 MB'ı
 # geçince kırpılır.
@@ -22,6 +23,11 @@ alive() { [[ -f $RUN/$1.pid ]] && kill -0 "$(cat "$RUN/$1.pid")" 2>/dev/null; }
 for f in "$LOGS"/*.log; do
   [[ -f $f && $(stat -c %s "$f") -gt $((20 * 1024 * 1024)) ]] && { tail -c 5M "$f" >"$f.tmp" && mv "$f.tmp" "$f"; }
 done
+
+if [[ -f $RUN/auto-update ]]; then
+  out=$("$CTL" update 2>&1) || note "otomatik güncelleme başarısız: $(echo "$out" | tr '\n' ' ')"
+  [[ $out == güncellendi* ]] && note "otomatik güncelleme: $(echo "$out" | head -1)"
+fi
 
 for c in web worker; do
   [[ -f $RUN/$c.stopped ]] && continue
