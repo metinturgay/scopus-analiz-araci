@@ -3,7 +3,8 @@
 Scopus'ta bir konuda yayın yapan sorumlu yazarları e-posta adresleri, kurumları ve ülkeleriyle
 birlikte listeleyen Streamlit uygulaması. Uluslararası proje ortağı (ör. Twinning) aramak için yapıldı.
 
-Canlı: https://scopus-twinning.streamlit.app/
+Canlı: https://ardek.selcuk.edu.tr/partner-bul (kurum sunucusu; büyük dosyalar sunucuda işlenir, sonuç
+e-postayla gelir) · https://scopus-twinning.streamlit.app/
 
 ## Kullanım
 
@@ -26,6 +27,13 @@ python -m streamlit run app.py
 python tests/test_parser.py
 python tests/test_query.py
 python tests/test_fulltext.py
+python tests/test_server.py
+python tests/test_cache.py
 ```
+
+## Yayın
+
+`main`'e push edilen sürüm Streamlit Cloud'a kendiliğinden kurulur; kurum sunucusu GitHub'dan
+`partner-bul-ctl update` ile çeker. Ayrıntı: [deploy/server/README.md](deploy/server/README.md)
 
 Geliştirme notları ve çalışma mantığı: [CLAUDE.md](CLAUDE.md)

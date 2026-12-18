@@ -10,8 +10,13 @@ Kaynak, kullanıcının kendi kurum hesabıyla Scopus'tan indirdiği CSV dışa 
 
 - Canlı: https://scopus-twinning.streamlit.app/ (Streamlit Community Cloud)
 - Depo: https://github.com/metinturgay/scopus-analiz-araci (herkese açık)
-- Dağıtım: `main` dalına push edilince Streamlit Cloud kendiliğinden yeniden kurar. Push = canlıya alma;
-  yalnız kullanıcı isteyince commit/push yapılır. `.streamlit/config.toml` değişikliği uygulama yeniden
+- Kurum sunucusu: https://ardek.selcuk.edu.tr/partner-bul (aşağıda "Kurum sunucusu").
+- **Yayın iş akışı:** yerelde değişiklik + testler → commit → `main`'e push. Streamlit Cloud push'u
+  kendiliğinden kurar. Kurum sunucusu kodu GitHub'dan çeker: `~/partner-bul/bin/partner-bul-ctl update`
+  (dosyalar elle kopyalanmaz). `run/auto-update` açıksa ve bekçi cron'dan çalışıyorsa bu da kendiliğinden
+  olur; 2026-12-18 itibarıyla cron çalışmadığı için push'tan sonra `update` elle çalıştırılır.
+  Ayrıntı ve sıfırdan kurulum: [deploy/server/README.md](deploy/server/README.md).
+  Push = canlıya alma; yalnız kullanıcı isteyince commit/push yapılır. `.streamlit/config.toml` değişikliği uygulama yeniden
   başlayınca okunur.
 - Uygulama 2026-12'ye kadar "Twinning Partner Finder" adını taşıyordu; ad bilinçli olarak
   "Uluslararası Partner Bulucu" yapıldı. Twinning artık yalnız ülke seçiminde hazır bir listedir.
@@ -27,7 +32,7 @@ Kaynak, kullanıcının kendi kurum hesabıyla Scopus'tan indirdiği CSV dışa 
 | `report.py` | Kişi listesinin süzülmesi (`build_people`), Excel (`to_excel`), siteler arası sıralama. Arayüz ve işçi ortak kullanır. |
 | `jobs.py`, `worker.py`, `mailer.py` | Sunucu modu: iş kuyruğu, arka plan işçisi, e-posta (aşağıda "Kurum sunucusu"). |
 | `cache.py` | Ortak tam metin önbelleği (SQLite; yalnız kurum sunucusunda, aşağıda "Ortak önbellek"). |
-| `deploy/server/partner-bul-{ctl,watchdog}` | Sunucuda başlat/durdur ve bekçi betikleri. |
+| `deploy/server/` | Sunucu betikleri (`partner-bul-ctl`, `partner-bul-watchdog`) ve kurulum/yayın kılavuzu (`README.md`). |
 | `tools/elsevier_api_test.py` | Elsevier API anahtarı erişim testi (aşağıda). |
 | `tests/test_*.py` | Uydurma verilerle birim testleri (parser, query, fulltext, server, cache, api_tool); ağ kullanmaz. |
 | `.streamlit/config.toml` | Dosya başına yükleme sınırı (`maxUploadSize = 500` MB). |
