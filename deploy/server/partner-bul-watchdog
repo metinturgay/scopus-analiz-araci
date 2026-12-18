@@ -14,6 +14,8 @@ LOG="$LOGS/watchdog.log"
 [[ -x $CTL && -d $RUN ]] || exit 0
 exec 9>"$RUN/watchdog.lock"
 flock -n 9 || exit 0
+# Kilit 9 numaralı tanımlayıcıdadır: bekçinin başlattığı web/işçi onu devralırsa bekçi bir daha hiç
+# çalışamaz (2026-12-18'de otomatik güncellemeden sonra yaşandı). Bu yüzden her "$CTL" çağrısı 9>&- alır.
 
 date -u '+%F %T UTC' >"$RUN/watchdog.last"  # cron'un gerçekten çalıştığını görmek için
 
@@ -25,14 +27,14 @@ for f in "$LOGS"/*.log; do
 done
 
 if [[ -f $RUN/auto-update ]]; then
-  out=$("$CTL" update 2>&1) || note "otomatik güncelleme başarısız: $(echo "$out" | tr '\n' ' ')"
+  out=$("$CTL" update 9>&- 2>&1) || note "otomatik güncelleme başarısız: $(echo "$out" | tr '\n' ' ')"
   [[ $out == güncellendi* ]] && note "otomatik güncelleme: $(echo "$out" | head -1)"
 fi
 
 for c in web worker; do
   [[ -f $RUN/$c.stopped ]] && continue
   if ! alive "$c"; then
-    note "$c çalışmıyordu; başlatılıyor: $("$CTL" start "$c" 2>&1 | tr '\n' ' ')"
+    note "$c çalışmıyordu; başlatılıyor: $("$CTL" start "$c" 9>&- 2>&1 | tr '\n' ' ')"
   fi
 done
 
@@ -41,7 +43,7 @@ if [[ ! -f $RUN/web.stopped ]] && alive web; then
     rm -f "$RUN/web.health-fail"
   elif [[ -f $RUN/web.health-fail ]]; then
     rm -f "$RUN/web.health-fail"
-    note "web iki denetimdir yanıt vermiyor; yeniden başlatılıyor: $("$CTL" restart web 2>&1 | tr '\n' ' ')"
+    note "web iki denetimdir yanıt vermiyor; yeniden başlatılıyor: $("$CTL" restart web 9>&- 2>&1 | tr '\n' ' ')"
   else
     touch "$RUN/web.health-fail"
   fi
