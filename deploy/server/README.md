@@ -24,13 +24,16 @@ Adres: https://ardek.selcuk.edu.tr/partner-bul — CyberPanel / OpenLiteSpeed su
 3. Sunucuda: `~/partner-bul/bin/partner-bul-ctl update`
    - `origin/main` yeni değilse "güncel" der, hiçbir şeyi yeniden başlatmaz.
    - Yeniyse: kodu çeker, `requirements.txt` değiştiyse paketleri kurar, `bin/` betiklerini yeniler,
-     web ve işçiyi yeniden başlatır. Süren iş kaldığı yerden devam eder; yalnız **açık erişim sorgusu**
-     adımındayken yeniden başlatma o sorguyu baştan yaptırır (büyük işte 15-20 dk), o adımı beklemek iyi olur.
+     web ve işçiyi yeniden başlatır. Süren iş kaldığı yerden devam eder.
+   - Bir iş **açık erişim sorgusundaysa** güncelleme o adım bitene kadar ertelenir ("ertelendi" yazar;
+     beklemeden: `update --now`). Sorgu 2.000 DOI'lik parçalarla önbelleğe yazıldığından yeniden başlatma
+     en çok bir parçayı tekrarlatır; ilerleme `jobs/<id>/meta.json` içinde yüzdeyle görünür.
    - Geçmiş: `logs/update.log`. Sunucudaki kodda elle değişiklik varsa güncelleme durur.
 4. Doğrulama: `partner-bul-ctl status` (sürüm, sağlık, kuyruk) ve sitenin kendisi.
 
-**Otomatik yayın (push = canlıya alma):** `touch ~/partner-bul/run/auto-update` ile açılır; bekçi her
-çalışmasında (5 dk) `update` dener. Bekçi cron'dan çalışmıyorsa otomatik yayın da çalışmaz;
+**Otomatik yayın (push = canlıya alma, 2026-12-18'den beri açık):** `run/auto-update` dosyası varken bekçi
+her çalışmasında (5 dk) `update` dener; push en geç ~5 dk sonra sunucuda olur. Yaptığı güncellemeler
+`logs/watchdog.log` ve `logs/update.log`'a yazılır. Bekçi cron'dan çalışmıyorsa otomatik yayın da çalışmaz;
 `cat ~/partner-bul/run/watchdog.last` son çalışma zamanını gösterir. Kapatmak: işaret dosyasını silin.
 
 ## Günlük yönetim
@@ -40,7 +43,7 @@ partner-bul-ctl status                 # web, işçi, sağlık, kuyruk, çalış
 partner-bul-ctl restart [web|worker]   # işçi SIGTERM ile durur; süren iş yarıda kalmış sayılmaz
 partner-bul-ctl stop worker            # elle durdurma; bekçi bu bileşeni başlatmaz
 partner-bul-ctl start worker           # elle durdurma işaretini kaldırır
-partner-bul-ctl update                 # GitHub'dan güncelle
+partner-bul-ctl update [--now]         # GitHub'dan güncelle (açık erişim sorgusu sürerken ertelenir)
 ```
 
 ## Sıfırdan kurulum
@@ -79,8 +82,9 @@ partner-bul-ctl update                 # GitHub'dan güncelle
 7. Bekçi her 5 dakikada bir çalışmalı (çöken bileşeni ve sunucu yeniden başlayınca siteyi açar):
    `*/5 * * * * /home/ardekstats.selcuk.edu.tr/partner-bul/bin/partner-bul-watchdog`
    CyberPanel **Websites → ardekstats.selcuk.edu.tr → Cron Jobs** (süreçlerin kullanıcısı o sitenin).
-   **Açık sorun (2026-12-18):** panelden eklenen satır çalışmadı (`run/watchdog.last` güncellenmiyor);
-   çözülene kadar bekçi ve otomatik yayın çalışmaz.
+   Satır **ardekstats** sitesinin altında olmalı: ardek.selcuk.edu.tr altına eklenen satır o sitenin
+   kullanıcısıyla (ardek3213) çalışıp hiçbir şey yapmadan çıkıyordu (2026-12-18). Doğrulama:
+   `cat ~/partner-bul/run/watchdog.last` 5 dakikada bir güncellenmeli.
 
 ## Sorun giderme
 

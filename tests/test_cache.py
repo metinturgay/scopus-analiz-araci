@@ -96,6 +96,31 @@ def test_second_job_reads_nothing_again():
         shutil.rmtree(root)
 
 
+def test_interrupted_lookup_resumes_by_chunk():
+    root, cache = _cache()
+    try:
+        dois = [f"10.1/{i}" for i in range(5)]
+        asked, seen = [], []
+
+        def failing(part, **kw):
+            asked.append(list(part))
+            if len(asked) == 2:
+                raise RuntimeError("yeniden başlatıldı")
+            kw["progress"](len(part), len(part), "OpenAlex")
+            return {d: {"is_oa": False} for d in part}
+
+        try:
+            cached_lookup(dois, failing, cache, progress=lambda d, t, label: seen.append((d, t)), chunk=2)
+        except RuntimeError:
+            pass
+        assert asked == [["10.1/0", "10.1/1"], ["10.1/2", "10.1/3"]] and seen[0] == (1, 5)
+        asked.clear()
+        oa = cached_lookup(dois, lambda part, **kw: asked.append(list(part)) or {d: {} for d in part}, cache, chunk=2)
+        assert asked == [["10.1/2", "10.1/3"], ["10.1/4"]] and len(oa) == 5   # ilk parça yeniden sorulmadı
+    finally:
+        shutil.rmtree(root)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):

@@ -13,8 +13,9 @@ Kaynak, kullanıcının kendi kurum hesabıyla Scopus'tan indirdiği CSV dışa 
 - Kurum sunucusu: https://ardek.selcuk.edu.tr/partner-bul (aşağıda "Kurum sunucusu").
 - **Yayın iş akışı:** yerelde değişiklik + testler → commit → `main`'e push. Streamlit Cloud push'u
   kendiliğinden kurar. Kurum sunucusu kodu GitHub'dan çeker: `~/partner-bul/bin/partner-bul-ctl update`
-  (dosyalar elle kopyalanmaz). `run/auto-update` açıksa ve bekçi cron'dan çalışıyorsa bu da kendiliğinden
-  olur; 2026-12-18 itibarıyla cron çalışmadığı için push'tan sonra `update` elle çalıştırılır.
+  (dosyalar elle kopyalanmaz). **Otomatik yayın açık:** bekçi (cron, 5 dk) `run/auto-update` varken
+  güncellemeyi kendisi yapar; push en geç ~5 dk sonra sunucudadır. Açık erişim sorgusu süren bir iş varsa
+  güncelleme o adım bitene kadar ertelenir.
   Ayrıntı ve sıfırdan kurulum: [deploy/server/README.md](deploy/server/README.md).
   Push = canlıya alma; yalnız kullanıcı isteyince commit/push yapılır. `.streamlit/config.toml` değişikliği uygulama yeniden
   başlayınca okunur.
@@ -169,9 +170,8 @@ tarayıcı kapansa da `worker.py` işi yürütür, tam Excel (Kişiler, Ülke Ö
   `partner-bul-ctl update` `origin/main`'i çeker; değişiklik varsa `requirements.txt` değiştiyse paketleri
   kurar, `deploy/server/*` betiklerini `bin/`'e kopyalar, web ve işçiyi yeniden başlatır (süren iş kaldığı
   yerden sürer; yalnız açık erişim sorgusu sırasında yeniden başlatma o sorguyu baştan yaptırır).
-  `logs/update.log` geçmişi tutar. Sunucuda elle değişiklik varsa güncelleme durur. `run/auto-update`
-  dosyası varsa bekçi her çalışmasında güncellemeyi dener (push = canlıya alma); bekçi cron'dan çalışmadıkça
-  bu da çalışmaz.
+  `logs/update.log` geçmişi tutar. Sunucuda elle değişiklik varsa güncelleme durur. Açık erişim sorgusu
+  2.000 DOI'lik parçalarla önbelleğe yazılır (`cached_lookup`); yarıda kalan sorgu yalnız kalan parçaları sorar.
 - E-posta: **kimlik doğrulamalı SMTP** (posta.selcuk.edu.tr:587, STARTTLS). Sunucunun kendi postfix'i
   KULLANILAMAZ: mailgateway.selcuk.edu.tr bu IP'yi reddediyor (`550 … blocked using TrendAI Email Reputation
   Services`, 18.12.2026; ters DNS de yok) ve sendmail reddi sonradan bildirdiği için posta sessizce kaybolur.

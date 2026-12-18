@@ -1,8 +1,10 @@
 #!/bin/bash
 # Uluslararası Partner Bulucu (kurum sunucusu) denetimi.
 #   partner-bul-ctl start|stop|restart|status [web|worker]   (bileşen verilmezse ikisi de)
-#   partner-bul-ctl update   GitHub'dan (main) çeker; değişiklik varsa paketleri ve betikleri günceller,
-#                            ikisini de yeniden başlatır. Süren iş kaldığı yerden devam eder.
+#   partner-bul-ctl update [--now]   GitHub'dan (main) çeker; değişiklik varsa paketleri ve betikleri
+#                            günceller, ikisini de yeniden başlatır. Süren iş kaldığı yerden devam eder.
+#                            Bir iş açık erişim sorgusundaysa güncelleme sorgu bitene kadar ertelenir
+#                            (--now ile beklemeden yapılır).
 # web: Streamlit (127.0.0.1:8501, yol /partner-bul; dışarıya OpenLiteSpeed vekil bağlamıyla açılır)
 # worker: e-postayla teslim edilen işleri yürüten işçi (worker.py)
 # "stop" elle durdurma işareti bırakır; bekçi bu bileşene dokunmaz. "start" işareti kaldırır.
@@ -72,6 +74,10 @@ update() {
   local old new
   old=$(git rev-parse HEAD); new=$(git rev-parse origin/main)
   if [[ $old == "$new" ]]; then echo "güncel (${old:0:7})"; return 0; fi
+  if [[ ${1:-} != --now ]] && grep -qs '"progress": "Açık erişim sorgusu' "$PARTNER_JOBS_DIR"/*/meta.json; then
+    echo "ertelendi: bir iş açık erişim sorgusunda (${new:0:7} bekliyor; beklemeden: update --now)"
+    return 0
+  fi
   local req_changed
   req_changed=$(git diff --name-only "$old" "$new" -- requirements.txt)
   git reset -q --hard "$new"
@@ -87,7 +93,7 @@ update() {
 }
 
 cmd=${1:-status}
-if [[ $cmd == update ]]; then update; exit $?; fi
+if [[ $cmd == update ]]; then update "${2:-}"; exit $?; fi
 parts=${2:-"web worker"}
 for c in $parts; do
   case $cmd in

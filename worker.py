@@ -72,7 +72,10 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
     oa = read_json(job_dir / "oa.json")
     if oa is None:
         progress(f"Açık erişim sorgusu ({_fmt(len(dois))} DOI)")
-        oa = cached_lookup(dois, lookup, cache)
+        def oa_progress(done, total, label):
+            pct = 100 * done // max(1, total)
+            progress(f"Açık erişim sorgusu: {_fmt(done)}/{_fmt(total)} DOI (%{pct}, {label})")
+        oa = cached_lookup(dois, lookup, cache, progress=oa_progress)
         write_json(job_dir / "oa.json", oa)
     results = read_json(job_dir / "results.json", {})
     if cache is not None:  # daha önce (başka işte ya da başka kullanıcıda) okunmuş makaleler yeniden okunmaz

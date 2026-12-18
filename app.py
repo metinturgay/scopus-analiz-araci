@@ -469,7 +469,7 @@ def render_fulltext(data, f: dict) -> None:
             cache = _shared_cache()
             state["oa"] = cached_lookup(
                 dois, lookup_open_access, cache,
-                progress=lambda d, t, label: bar.progress(d / t, text=f"{label}: {_fmt(d)}/{_fmt(t)}"))
+                progress=lambda d, t, label: bar.progress(d / t, text=f"Açık erişim ({label}): {_fmt(d)}/{_fmt(t)} DOI"))
             if cache is not None:
                 hits = cache.get_results([d for d in dois if d in state["oa"] and state["oa"][d]["is_oa"]])
                 state["results"].update(hits)

@@ -110,7 +110,7 @@ def test_process_sends_excel_with_fulltext_and_cleans_up():
         meta = _job(root)
         job_dir = root / meta["id"]
         outbox, fetcher = Outbox(), FakeFetcher()
-        assert worker.process(job_dir, fetcher=fetcher, lookup=lambda dois: OA, sender=outbox) == "done"
+        assert worker.process(job_dir, fetcher=fetcher, lookup=lambda dois, **k: OA, sender=outbox) == "done"
         assert not job_dir.exists()                                  # CSV ve sonuçlar silindi
         assert not any("abc.2" in u for u in fetcher.calls)           # abonelikli makale indirilmedi
         (msg,) = outbox
@@ -134,7 +134,7 @@ def test_filters_and_scopus_only_job():
         f = dict(FILTERS, mode="Tüm dünya (Türkiye hariç)")
         meta = _job(root, fulltext=False, filters=f)
         outbox, fetcher = Outbox(), FakeFetcher()
-        worker.process(root / meta["id"], fetcher=fetcher, lookup=lambda dois: OA, sender=outbox)
+        worker.process(root / meta["id"], fetcher=fetcher, lookup=lambda dois, **k: OA, sender=outbox)
         assert fetcher.calls == []                                    # tam metin istenmedi
         sheets = pd.read_excel(io.BytesIO(next(outbox[0].iter_attachments()).get_content()), sheet_name=None)
         emails = set(sheets["Kişiler"]["E-posta"])
@@ -203,7 +203,7 @@ def test_unsent_result_waits_in_outbox_and_is_retried():
         def broken(msg):
             raise MailNotConfigured("yok")
 
-        assert worker.process(root / meta["id"], lookup=lambda dois: OA, sender=broken) == "held"
+        assert worker.process(root / meta["id"], lookup=lambda dois, **k: OA, sender=broken) == "held"
         assert not (root / meta["id"]).exists()                     # girdi CSV'leri yine silindi
         (held,) = (root / worker.OUTBOX).glob("*.eml")              # sonuç kaybolmadı
         assert worker.flush_outbox(root, sender=broken, force=True) == 0 and held.exists()

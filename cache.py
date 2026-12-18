@@ -162,12 +162,29 @@ def open_cache() -> FulltextCache | None:
     return FulltextCache(path) if path else None
 
 
-def cached_lookup(dois, lookup, cache: FulltextCache | None, **kwargs) -> dict[str, dict]:
-    """Açık erişim sorgusu; önbellekte olan DOI'ler yeniden sorgulanmaz."""
-    if cache is None:
-        return lookup(dois, **kwargs)
-    known = cache.get_oa(dois)
+def cached_lookup(dois, lookup, cache: FulltextCache | None, progress=None, chunk: int = 2000) -> dict[str, dict]:
+    """Açık erişim sorgusu, `chunk` DOI'lik parçalarla. Önbellekte olan DOI yeniden sorgulanmaz; her parça
+    biter bitmez önbelleğe yazılır, böylece yarıda kesilen sorgu yeniden başlayınca yalnız kalan parçaları sorar.
+
+    progress(done, total, label): DOI cinsinden genel ilerleme (OpenAlex parçanın ~%80'i, PubMed Central ~%20'si).
+    """
+    dois = list(dict.fromkeys(dois))
+    known = cache.get_oa(dois) if cache is not None else {}
     missing = [d for d in dois if d not in known]
-    fresh = lookup(missing, **kwargs) if missing else {}
-    cache.put_oa(fresh)
-    return {**known, **fresh}
+    total, out = len(dois), dict(known)
+    for i in range(0, len(missing), chunk):
+        part = missing[i:i + chunk]
+        base = len(known) + i
+        kwargs = {}
+        if progress:
+            def inner(d, t, label, base=base, n=len(part)):
+                share = 0.8 * d / t if label == "OpenAlex" else 0.8 + 0.2 * d / t
+                progress(base + int(n * share), total, label)
+            kwargs["progress"] = inner
+        fresh = lookup(part, **kwargs)
+        if cache is not None:
+            cache.put_oa(fresh)
+        out.update(fresh)
+    if progress:
+        progress(total, total, "tamam")
+    return out
