@@ -18,7 +18,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from fulltext import RETRYABLE, ST_BLOCKED, ST_OK, reason_kind
+from fulltext import RETRYABLE, SKIPPED_REASON, ST_BLOCKED, ST_OK, reason_kind
 
 DAY = 86400
 KEEP_OK = 730 * DAY
@@ -36,7 +36,10 @@ def cache_path() -> Path | None:
 def cacheable(result: dict) -> bool:
     if result.get("status") == ST_OK:
         return True
-    return result.get("status") == ST_BLOCKED and reason_kind(result.get("note", "")) not in RETRYABLE
+    note = result.get("note", "") or ""
+    if SKIPPED_REASON in note:  # hiç denenmedi (site erken bırakıldı): sonraki iş yeniden dener
+        return False
+    return result.get("status") == ST_BLOCKED and reason_kind(note) not in RETRYABLE
 
 
 class FulltextCache:

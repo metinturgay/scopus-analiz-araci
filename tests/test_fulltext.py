@@ -7,7 +7,9 @@ import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from cache import cacheable  # noqa: E402
 from fulltext import (  # noqa: E402
+    SKIPPED_REASON, reason_kind,
     fetch_pmc_emails, lookup_open_access, pmc_ids_for, split_pmc_articleset,
     SOURCE_FULLTEXT, SOURCE_PMC, ST_BLOCKED, ST_CLOSED, ST_OK, Fetched, PoliteFetcher, assign_owner, emails_from_jats,
     emails_from_text, find_doi, fulltext_contacts, match_title, normalize_doi, parse_landing_page, process_paper,
@@ -225,6 +227,29 @@ def test_deduplicate_keeps_scopus_row_and_merges_sources():
     assert people.loc["j.smith@leeds.ac.uk", "Makale Sayısı"] == 2
     assert people.loc["j.smith@leeds.ac.uk", "Kaynak"] == "Scopus yazışma adresi, Makale tam metni"
     assert people.loc["j.smith@leeds.ac.uk", "Eşleşme"] == "Kesin"
+
+
+def test_polite_fetcher_gives_up_on_persistently_blocking_site():
+    pages = {"https://open.example/robots.txt": b"", "https://shut.example/robots.txt": b""}
+    for i in range(10):
+        pages[f"https://open.example/{i}.pdf"] = b"%PDF-1.7"
+        pages[f"https://shut.example/{i}.pdf"] = b"<html>Access denied</html>"
+    calls = []
+
+    def opener(req, timeout):
+        calls.append(req.full_url)
+        return _Resp(pages[req.full_url])
+
+    fetcher = PoliteFetcher(min_interval=0, opener=opener, give_up_after=4, give_up_success=0.25)
+    shut = [fetcher.get(f"https://shut.example/{i}.pdf", "pdf") for i in range(10)]
+    opened = [fetcher.get(f"https://open.example/{i}.pdf", "pdf") for i in range(10)]
+    assert all(r.ok for r in opened)                                     # iyi site etkilenmez
+    assert sum(1 for u in calls if u.startswith("https://shut.example/") and u.endswith(".pdf")) == 4
+    assert [r.reason for r in shut[4:]] == [SKIPPED_REASON] * 6
+    assert fetcher.given_up_hosts() == {"shut.example": (4, 0)}
+    assert reason_kind("PDF: " + SKIPPED_REASON) == "site çoğunlukla engelliyor (denenmedi)"
+    assert not cacheable({"doi": "x", "status": ST_BLOCKED, "note": "PDF: " + SKIPPED_REASON})
+    assert cacheable({"doi": "x", "status": ST_BLOCKED, "note": "PDF: HTTP 403"})
 
 
 if __name__ == "__main__":

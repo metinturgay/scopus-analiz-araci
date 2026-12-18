@@ -56,6 +56,12 @@ NCBI_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 NCBI_TOOL = "UluslararasiPartnerBulucu"
 NCBI_INTERVAL = 0.4
 MAX_CRAWL_DELAY = 30  # robots.txt bundan uzun bekleme isterse o site hiç okunmaz
+# Sürekli engelleyen site erken bırakılır: ilk GIVE_UP_AFTER denemenin başarı oranı GIVE_UP_SUCCESS'in
+# altındaysa o sitenin kalan makaleleri istek atılmadan "tarayıcıda açın" listesine geçer (kullanıcı
+# kararı 2026-12-18: doi.org ve ScienceDirect'te başarı ~%6 iken saatler harcanıyordu).
+GIVE_UP_AFTER = 30
+GIVE_UP_SUCCESS = 0.10
+SKIPPED_REASON = "site çoğunlukla engelliyor, denenmedi"
 PMC_ID_RE = re.compile(r"\bPMC(\d{1,10})\b")
 _NCBI_HOSTS = ("ncbi.nlm.nih.gov", "europepmc.org")  # PDF/sayfa bağlantıları robots.txt ile kapalı
 
@@ -265,7 +271,8 @@ class PoliteFetcher:
     """
 
     def __init__(self, min_interval: float = 1.0, timeout: int = 20, max_bytes: int = 30_000_000,
-                 opener=None, check_robots: bool = True, total_timeout: float = 45):
+                 opener=None, check_robots: bool = True, total_timeout: float = 45,
+                 give_up_after: int = GIVE_UP_AFTER, give_up_success: float = GIVE_UP_SUCCESS):
         self.min_interval = min_interval
         self.timeout = timeout
         self.total_timeout = total_timeout
@@ -276,6 +283,8 @@ class PoliteFetcher:
         self._last: dict[str, float] = {}
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
         self._delay: dict[str, float] = {}
+        self.give_up_after, self.give_up_success = give_up_after, give_up_success
+        self._tries: dict[str, list[int]] = {}  # site -> [deneme, başarı]
         self._guard = threading.Lock()
 
     def _lock_for(self, host: str) -> threading.Lock:
@@ -330,13 +339,34 @@ class PoliteFetcher:
         rp = self._robots[host]
         return rp is None or rp.can_fetch(USER_AGENT, url)
 
+    def given_up(self, host: str) -> bool:
+        tries, ok = self._tries.get(host, (0, 0))
+        return bool(self.give_up_after) and tries >= self.give_up_after and ok < self.give_up_success * tries
+
+    def given_up_hosts(self) -> dict[str, tuple[int, int]]:
+        """Bırakılan siteler: {site: (deneme, başarı)}."""
+        return {h: tuple(t) for h, t in self._tries.items() if self.given_up(h)}
+
     def get(self, url: str, kind: str) -> Fetched:
         """kind: 'pdf', 'xml' ya da 'html'."""
         host = urllib.parse.urlsplit(url).netloc.lower()
         if not host:
             return Fetched(False, reason="geçersiz bağlantı")
+        if self.given_up(host):
+            return Fetched(False, reason=SKIPPED_REASON)
+        got = self._get(url, kind, host)
+        if got.reason != SKIPPED_REASON:
+            with self._guard:
+                t = self._tries.setdefault(host, [0, 0])
+                t[0] += 1
+                t[1] += int(got.ok)
+        return got
+
+    def _get(self, url: str, kind: str, host: str) -> Fetched:
         accept = {"pdf": "application/pdf", "xml": "application/xml", "html": "text/html"}[kind]
         with self._lock_for(host):
+            if self.given_up(host):  # sırada beklerken site bırakılmış olabilir
+                return Fetched(False, reason=SKIPPED_REASON)
             try:
                 if not self._allowed(url, host):
                     return Fetched(False, reason="robots.txt izin vermiyor")
@@ -527,7 +557,8 @@ RETRYABLE = ("PDF okunamadı", "bağlantı hatası", "zaman aşımı", "sunucu h
 def reason_kind(note: str) -> str:
     """Engellenme ayrıntısını kısa bir nedene indirger (arayüzdeki özet için)."""
     note = note or ""
-    for needle, label in (("robots", "robots.txt izin vermiyor"), ("bot", "bot doğrulaması"),
+    for needle, label in (("denenmedi", "site çoğunlukla engelliyor (denenmedi)"),
+                          ("robots", "robots.txt izin vermiyor"), ("bot", "bot doğrulaması"),
                           ("HTTP 403", "erişim reddedildi (403)"), ("HTTP 429", "hız sınırı (429)"),
                           ("zaman aşımı", "zaman aşımı"), ("bağlantı hatası", "bağlantı hatası"),
                           ("HTTP 404", "bulunamadı (404)"), ("HTTP 5", "sunucu hatası"),

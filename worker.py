@@ -151,8 +151,9 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env")
     combined = contacts
     if meta["fulltext"] and len(papers):
         cache = open_cache() if cache == "env" else cache
-        oa, results = read_fulltexts(job_dir, papers, fetcher or PoliteFetcher(min_interval=1.0), lookup, progress,
-                                     cache)
+        fetcher = fetcher or PoliteFetcher(min_interval=1.0)
+        oa, results = read_fulltexts(job_dir, papers, fetcher, lookup, progress, cache)
+        dropped_hosts = getattr(fetcher, "given_up_hosts", dict)()
         progress("Liste hazırlanıyor")
         extra = fulltext_contacts(papers, results, contacts)
         combined = pd.concat([contacts.assign(Kaynak=SOURCE_SCOPUS), extra], ignore_index=True)
@@ -164,6 +165,10 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env")
                   f"otomatik okunamayan: {_fmt(len(blocked))}"
                   + (f" (daha önce okunmuş {_fmt(n_cached)} makale önbellekten geldi)" if n_cached else ""),
                   f"Tam metinden gelen yeni e-posta: {_fmt(extra['E-posta'].str.lower().nunique())}"]
+        if dropped_hosts:
+            lines.append("Sürekli engellediği için erken bırakılan siteler (kalan makaleleri 'Okunamayan "
+                         "Makaleler' sayfasında): " + ", ".join(
+                             f"{h} ({t} denemede {ok} başarılı)" for h, (t, ok) in sorted(dropped_hosts.items())))
 
     progress("Excel hazırlanıyor")
     people = build_people(combined, f)

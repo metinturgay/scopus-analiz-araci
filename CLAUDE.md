@@ -124,6 +124,11 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
   uyulur, 403/429 ve bot doğrulama sayfası (PDF yerine HTML) "engellendi" sayılır ve **aşılmaya çalışılmaz**.
   Kullanıcının tarayıcısı otomatik sürülmez; tamamlama elle açma + PDF yükleme ile yapılır. Abonelikli
   makaleler kurum lisansı gereği toplu indirilmez (kurumun IP aralığı engellenebilir).
+- **Erken bırakma (2026-12-18, kullanıcı kararı):** bir sitede ilk 30 denemenin %10'undan azı başarılıysa
+  o sitenin kalan makaleleri istek atılmadan "tarayıcıda açın" listesine geçer (`SKIPPED_REASON`,
+  indirici başına; sonuç postasında bırakılan siteler sayılarıyla yazılır). Gerekçe: 48.941 DOI'lik işte
+  doi.org (1.897) ve ScienceDirect (1.398) makalelerinde başarı ~%6 iken saatler harcanıyordu. Bedeli bu
+  sitelerdeki ~%6'lık kısım. Denenmeyen makale önbelleğe yazılmaz; sonraki iş yeniden dener.
 - Paralellik siteler arasındadır (8 iş parçacığı, makaleler `_interleave_by_host` ile siteler arasında
   dağıtılır). Tek indirme 45 sn'yi aşarsa kesilir. Geçici hatalar ("bağlantı hatası", "zaman aşımı",
   "sunucu hatası", "PDF okunamadı") düğmeyle yeniden denenir; erişim reddi ve bot doğrulaması denenmez.
