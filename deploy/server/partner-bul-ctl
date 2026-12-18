@@ -13,6 +13,7 @@ LOGS="$ROOT/logs"
 PORT=8501
 BASE=partner-bul
 export PARTNER_JOBS_DIR="$ROOT/jobs"
+export PARTNER_CACHE="$ROOT/cache/fulltext.sqlite"  # ortak tam metin önbelleği (2 yıl saklama, cache.py)
 export PARTNER_MAIL_FROM="noreply@ardek.selcuk.edu.tr"
 export PYTHONUNBUFFERED=1
 mkdir -p "$RUN" "$LOGS" "$PARTNER_JOBS_DIR"

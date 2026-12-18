@@ -28,6 +28,7 @@ from fulltext import (
     RETRYABLE, SOURCE_SCOPUS, ST_BLOCKED, ST_OK, PoliteFetcher, fulltext_contacts, lookup_open_access,
     normalize_doi, process_paper, reason_kind,
 )
+from cache import cached_lookup, open_cache
 from jobs import ACTIVE, jobs_dir, list_jobs, read_json, update_meta, write_json
 from mailer import MailNotConfigured, MAX_ATTACHMENT, build_message, send
 from report import MODE_NO_TR, MODE_SELECT, build_people, paper_scores, prioritize, to_excel
@@ -65,15 +66,18 @@ def _read_inputs(job_dir: Path) -> tuple[pd.DataFrame, int, list[str]]:
 
 
 def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_open_access,
-                   progress=lambda text: None) -> tuple[dict, dict]:
+                   progress=lambda text: None, cache=None) -> tuple[dict, dict]:
     """Açık erişim sorgusu + tam metin okuma; ara sonuçlar diske yazılır, yeniden başlayınca sürer."""
     dois = list(dict.fromkeys(d for d in papers["DOI"].map(normalize_doi) if d)) if "DOI" in papers.columns else []
     oa = read_json(job_dir / "oa.json")
     if oa is None:
         progress(f"Açık erişim sorgusu ({_fmt(len(dois))} DOI)")
-        oa = lookup(dois)
+        oa = cached_lookup(dois, lookup, cache)
         write_json(job_dir / "oa.json", oa)
     results = read_json(job_dir / "results.json", {})
+    if cache is not None:  # daha önce (başka işte ya da başka kullanıcıda) okunmuş makaleler yeniden okunmaz
+        cache.put_results(results.values())  # yarıda kalıp sürdürülen işin okudukları da saklanır
+        results.update(cache.get_results([d for d in dois if d in oa and oa[d]["is_oa"] and d not in results]))
 
     def run(todo: list[str], label: str) -> None:
         if not todo:
@@ -84,6 +88,8 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
             for done, fut in enumerate(as_completed(futures), 1):
                 res = fut.result()
                 results[res["doi"]] = res
+                if cache is not None:
+                    cache.put_result(res)
                 if time.monotonic() - last > CHECKPOINT_SECONDS or done == len(futures):
                     write_json(job_dir / "results.json", results)
                     progress(f"{label}: {_fmt(done)}/{_fmt(len(futures))}")
@@ -124,7 +130,7 @@ def _filters_text(f: dict) -> str:
     return where + "; " + ", ".join(extra)
 
 
-def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access) -> tuple[bytes, str, str]:
+def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env") -> tuple[bytes, str, str]:
     """İşi yapar. Dönüş: (Excel, e-posta konusu, e-posta metni)."""
     started = time.monotonic()
     meta = read_json(job_dir / "meta.json")
@@ -141,15 +147,19 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access) -> tuple[byt
     blocked = None
     combined = contacts
     if meta["fulltext"] and len(papers):
-        oa, results = read_fulltexts(job_dir, papers, fetcher or PoliteFetcher(min_interval=1.0), lookup, progress)
+        cache = open_cache() if cache == "env" else cache
+        oa, results = read_fulltexts(job_dir, papers, fetcher or PoliteFetcher(min_interval=1.0), lookup, progress,
+                                     cache)
         progress("Liste hazırlanıyor")
         extra = fulltext_contacts(papers, results, contacts)
         combined = pd.concat([contacts.assign(Kaynak=SOURCE_SCOPUS), extra], ignore_index=True)
         blocked = blocked_table(papers, results)
         n_oa = sum(1 for v in oa.values() if v["is_oa"])
         n_ok = sum(1 for r in results.values() if r["status"] == ST_OK)
+        n_cached = sum(1 for r in results.values() if r.get("cached"))
         lines += [f"Açık erişimli makale: {_fmt(n_oa)}; tam metni okunan: {_fmt(n_ok)}; "
-                  f"otomatik okunamayan: {_fmt(len(blocked))}",
+                  f"otomatik okunamayan: {_fmt(len(blocked))}"
+                  + (f" (daha önce okunmuş {_fmt(n_cached)} makale önbellekten geldi)" if n_cached else ""),
                   f"Tam metinden gelen yeni e-posta: {_fmt(extra['E-posta'].str.lower().nunique())}"]
 
     progress("Excel hazırlanıyor")
@@ -203,7 +213,7 @@ def _on_sigterm(signum, frame):  # noqa: ARG001
     os._exit(0)
 
 
-def process(job_dir: Path, fetcher=None, lookup=lookup_open_access, sender=send) -> str:
+def process(job_dir: Path, fetcher=None, lookup=lookup_open_access, sender=send, cache="env") -> str:
     """Bir işi baştan sona yürütür; klasörü siler. Dönüş: 'done' ya da 'failed'."""
     global _current_job
     _current_job = job_dir
@@ -214,7 +224,7 @@ def process(job_dir: Path, fetcher=None, lookup=lookup_open_access, sender=send)
     try:
         if attempts > MAX_ATTEMPTS:
             raise RuntimeError("iş birkaç kez yarıda kaldı (büyük olasılıkla bellek yetmedi)")
-        data, subject, body = run_job(job_dir, fetcher, lookup)
+        data, subject, body = run_job(job_dir, fetcher, lookup, cache)
         name = f"uluslararasi_partnerler_{meta['created'][:10]}.xlsx"
         msg = build_message(meta["email"], subject, body, (name, data))
         outcome = "done" if deliver(job_dir.parent, meta["id"], msg, sender) else "held"

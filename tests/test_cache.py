@@ -1,0 +1,109 @@
+"""Ortak önbellek testleri (cache.py): geçici klasör, ağ yok. Çalıştırma: python tests/test_cache.py"""
+import os
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(__file__))
+os.environ["PARTNER_SMTP_CONFIG"] = os.path.join(tempfile.gettempdir(), "partner-test-yok", "smtp.conf")
+
+from cache import KEEP_BLOCKED, KEEP_OA, KEEP_OK, FulltextCache, cached_lookup  # noqa: E402
+from fulltext import ST_BLOCKED, ST_OK  # noqa: E402
+
+OK = {"doi": "10.1/ok", "status": ST_OK, "source": "PDF", "emails": [("a@x.org", "Ad, A.")], "note": "", "link": "l"}
+BLOCKED = {"doi": "10.1/bot", "status": ST_BLOCKED, "source": "", "emails": [], "note": "PDF: HTTP 403", "link": "l"}
+TRANSIENT = {"doi": "10.1/tmp", "status": ST_BLOCKED, "source": "", "emails": [], "note": "PDF: zaman aşımı", "link": ""}
+
+
+def _cache():
+    root = Path(tempfile.mkdtemp(prefix="partner-cache-"))
+    return root, FulltextCache(root / "cache" / "fulltext.sqlite")
+
+
+def test_store_and_read_back():
+    root, cache = _cache()
+    try:
+        assert cache.put_results([OK, BLOCKED, TRANSIENT]) == 2          # geçici hata saklanmaz
+        got = cache.get_results(["10.1/ok", "10.1/bot", "10.1/tmp", "10.1/yok"])
+        assert set(got) == {"10.1/ok", "10.1/bot"}
+        assert got["10.1/ok"]["emails"] == [("a@x.org", "Ad, A.")] and got["10.1/ok"]["cached"]
+        assert cache.put_results([got["10.1/ok"]]) == 0                  # önbellekten geleni yeniden yazmaz
+        if os.name == "posix":
+            assert oct(cache.path.stat().st_mode & 0o777) == "0o600"
+    finally:
+        shutil.rmtree(root)
+
+
+def test_retention_periods():
+    root, cache = _cache()
+    try:
+        t0 = time.time()
+        cache.put_results([OK, BLOCKED], now=t0)
+        cache.put_oa({"10.1/ok": {"is_oa": True}}, now=t0)
+        later = t0 + KEEP_BLOCKED + 60                                   # 30 gün sonra: engelli düşer
+        assert set(cache.get_results(["10.1/ok", "10.1/bot"], now=later)) == {"10.1/ok"}
+        assert cache.get_oa(["10.1/ok"], now=t0 + KEEP_OA + 60) == {}     # 90 gün sonra: açık erişim yeniden sorulur
+        assert cache.get_results(["10.1/ok"], now=t0 + KEEP_OK + 60) == {}  # 2 yıl sonra: okunan da düşer
+        assert cache.purge(now=t0 + KEEP_OK + 60) == 3                   # ve diskten silinir
+        assert cache.stats()["okunan"] == 0
+    finally:
+        shutil.rmtree(root)
+
+
+def test_cached_lookup_asks_only_missing():
+    root, cache = _cache()
+    try:
+        asked = []
+
+        def lookup(dois, **kw):
+            asked.append(list(dois))
+            return {d: {"is_oa": True, "pdf_urls": [], "landing": "", "pmcid": ""} for d in dois}
+
+        cached_lookup(["10.1/a", "10.1/b"], lookup, cache)
+        oa = cached_lookup(["10.1/a", "10.1/b", "10.1/c"], lookup, cache)
+        assert asked == [["10.1/a", "10.1/b"], ["10.1/c"]] and set(oa) == {"10.1/a", "10.1/b", "10.1/c"}
+        assert cached_lookup(["10.1/a"], lookup, None) and asked[-1] == ["10.1/a"]   # önbellek kapalı
+    finally:
+        shutil.rmtree(root)
+
+
+def test_second_job_reads_nothing_again():
+    """Aynı CSV ikinci kez yüklenince hiçbir makale yeniden indirilmez, sonuç aynıdır."""
+    import io
+
+    import pandas as pd
+    import test_server as ts
+    import worker
+
+    root, cache = _cache()
+    try:
+        bodies = []
+        for _ in range(2):
+            meta = ts._job(root / "jobs", email=f"kisi{len(bodies)}@selcuk.edu.tr")
+            fetcher, box = ts.FakeFetcher(), ts.Outbox()
+            assert worker.process(root / "jobs" / meta["id"], fetcher=fetcher, lookup=lambda d, **k: ts.OA,
+                                  sender=box, cache=cache) == "done"
+            bodies.append((fetcher.calls, box[0].get_body(("plain",)).get_content(),
+                           pd.read_excel(io.BytesIO(next(box[0].iter_attachments()).get_content()), sheet_name=None)))
+        (calls1, body1, xl1), (calls2, body2, xl2) = bodies
+        assert calls1 and calls2 == []                                   # ikinci işte siteye hiç istek yok
+        assert "önbellekten geldi" in body2 and "önbellekten" not in body1
+        assert xl1["Kişiler"].equals(xl2["Kişiler"])
+    finally:
+        shutil.rmtree(root)
+
+
+if __name__ == "__main__":
+    failed = 0
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print("ok  ", name)
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                print("FAIL", name, "->", repr(exc))
+    sys.exit(1 if failed else 0)

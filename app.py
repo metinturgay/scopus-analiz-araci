@@ -31,6 +31,7 @@ from scopus_parser import (
     paper_key,
     read_scopus_csv,
 )
+from cache import cached_lookup, open_cache
 from jobs import ALLOWED_DOMAIN, create_job, jobs_dir, queue_position, read_json, valid_recipient
 from report import MODE_ALL, MODE_NO_TR, MODE_SELECT, build_people, paper_scores, prioritize, to_excel
 from scopus_query import (
@@ -190,7 +191,8 @@ def render_server_job(data, f: dict) -> None:
         st.caption("Büyük dosyalar için: işlem sunucuda sürer, tarayıcıyı kapatabilirsiniz. Bitince tam Excel "
                    f"(Scopus sorumlu yazarları ve isterseniz tam metinden diğer yazarlar) yalnız @{ALLOWED_DOMAIN} "
                    "adreslerine gönderilir. Kenar çubuğundaki ülke ve liste ayarları uygulanır; dosyalarınız "
-                   "iş bitince sunucudan silinir.")
+                   "iş bitince sunucudan silinir. Okunan makalelerden çıkan yazar e-postaları, aynı makaleler "
+                   "yeniden okunmasın diye ortak önbellekte 2 yıl saklanır, sonra silinir.")
         sent = st.session_state.get("server_job")
         if sent and sent["key"] == data["key"]:
             pos = queue_position(root, sent["id"])
@@ -299,10 +301,17 @@ def _stop_job(state: dict) -> None:
             fut.cancel()
 
 
+@st.cache_resource
+def _shared_cache():
+    """Ortak tam metin önbelleği; yalnız kurum sunucusunda (PARTNER_CACHE) açıktır."""
+    return open_cache()
+
+
 def _start_job(dois: list[str], state: dict) -> None:
     """Okumayı arka planda başlatır; sonuçlar bitikçe state["results"]'a yazılır."""
     _stop_job(state)
     oa, results = state["oa"], state["results"]
+    cache = _shared_cache()
     fetcher = state.get("fetcher")
     if not isinstance(fetcher, PoliteFetcher):  # ilk iş ya da kod yeniden yüklendi
         fetcher = state["fetcher"] = PoliteFetcher(min_interval=1.0)
@@ -318,6 +327,8 @@ def _start_job(dois: list[str], state: dict) -> None:
             return
         res = process_paper(doi, oa.get(doi), fetcher)
         results[res["doi"]] = res
+        if cache is not None:
+            cache.put_result(res)
 
     pool = ThreadPoolExecutor(max_workers=JOB_WORKERS, thread_name_prefix="tam-metin")
     job["futures"] = [pool.submit(work, d) for d in job["dois"]]
@@ -396,6 +407,8 @@ def _handle_uploaded_pdfs(pdfs, papers: pd.DataFrame, state: dict) -> None:
             continue
         state["results"][doi] = {"doi": doi, "status": ST_OK, "source": SOURCE_UPLOAD, "emails": emails,
                                  "note": f.name, "link": ""}
+        if _shared_cache() is not None:  # elle yüklenen PDF'in emeği de saklanır
+            _shared_cache().put_result(state["results"][doi])
         done[f.file_id] = (f.name, doi, f"{len(emails)} e-posta")
 
 
@@ -453,8 +466,14 @@ def render_fulltext(data, f: dict) -> None:
                  f"(yaklaşık {max(1, len(dois) // 50 // 4)} dk altında; makale indirilmez).")
         if st.button("Açık erişim durumunu sorgula", type="primary", disabled=not dois):
             bar = st.progress(0.0, text="OpenAlex sorgulanıyor…")
-            state["oa"] = lookup_open_access(
-                dois, progress=lambda d, t, label: bar.progress(d / t, text=f"{label}: {_fmt(d)}/{_fmt(t)}"))
+            cache = _shared_cache()
+            state["oa"] = cached_lookup(
+                dois, lookup_open_access, cache,
+                progress=lambda d, t, label: bar.progress(d / t, text=f"{label}: {_fmt(d)}/{_fmt(t)}"))
+            if cache is not None:
+                hits = cache.get_results([d for d in dois if d in state["oa"] and state["oa"][d]["is_oa"]])
+                state["results"].update(hits)
+                state["from_cache"] = len(hits)
             st.rerun()
         return
 
@@ -472,6 +491,9 @@ def render_fulltext(data, f: dict) -> None:
     pending = [d for d in dois if d in oa and oa[d]["is_oa"] and d not in results]
     read = sum(1 for r in results.values() if r["status"] == ST_OK)
     st.write(f"Okunan: **{_fmt(read)}** · sırada: **{_fmt(len(pending))}**")
+    if state.get("from_cache"):
+        st.caption(f"{_fmt(state['from_cache'])} makale bu sunucuda daha önce okunmuştu; sonuçları önbellekten "
+                   "geldi, yeniden okunmadı. Okuma sonuçları 2 yıl saklanır, sonra silinir.")
     if pending and not running:
         st.caption(f"Tahmini süre: yaklaşık {max(1, round(len(pending) / 60))} dk. Okuma arka planda sürer; "
                    "bulunanlar listeye parça parça eklenir, istediğiniz an durdurabilirsiniz.")

@@ -26,9 +26,10 @@ Kaynak, kullanıcının kendi kurum hesabıyla Scopus'tan indirdiği CSV dışa 
 | `fulltext.py` | 3. sekme: OpenAlex açık erişim sorgusu, kibar indirici, PDF/XML/dergi sayfasından e-posta ayıklama ve yazara bağlama. Streamlit'e bağımlı değildir. |
 | `report.py` | Kişi listesinin süzülmesi (`build_people`), Excel (`to_excel`), siteler arası sıralama. Arayüz ve işçi ortak kullanır. |
 | `jobs.py`, `worker.py`, `mailer.py` | Sunucu modu: iş kuyruğu, arka plan işçisi, e-posta (aşağıda "Kurum sunucusu"). |
+| `cache.py` | Ortak tam metin önbelleği (SQLite; yalnız kurum sunucusunda, aşağıda "Ortak önbellek"). |
 | `deploy/server/partner-bul-{ctl,watchdog}` | Sunucuda başlat/durdur ve bekçi betikleri. |
 | `tools/elsevier_api_test.py` | Elsevier API anahtarı erişim testi (aşağıda). |
-| `tests/test_parser.py`, `tests/test_query.py`, `tests/test_fulltext.py`, `tests/test_api_tool.py` | Uydurma verilerle birim testleri; ağ kullanmaz. |
+| `tests/test_*.py` | Uydurma verilerle birim testleri (parser, query, fulltext, server, cache, api_tool); ağ kullanmaz. |
 | `.streamlit/config.toml` | Dosya başına yükleme sınırı (`maxUploadSize = 500` MB). |
 
 ## Çalışma mantığı (2. sekme)
@@ -173,6 +174,23 @@ tarayıcı kapansa da `worker.py` işi yürütür, tam Excel (Kişiler, Ülke Ö
 - Sunucunun çıkış IP'si kampüs adresidir: tam metin istekleri üniversite adına gider; kibarlık kuralları
   burada daha da önemli.
 
+## Ortak önbellek (2026-12-18)
+
+Bir makale bir kez okunur; aynı DOI başka bir işte ya da başka kullanıcıda geçerse yeniden indirilmez.
+Gerekçe (kullanıcı): CSV'leri yüklerken hata alan biri hangilerini yüklediğini unutup hepsini yeniden
+yükleyebilir; önbellek olmadan koca dosyalar baştan okunurdu. CSV adına göre ayrıca önlem gerekmedi.
+
+- Yalnız `PARTNER_CACHE` tanımlıysa açık (sunucuda `~/partner-bul/cache/fulltext.sqlite`, klasör 700, dosya
+  600). **Streamlit Cloud'da kapalıdır**: kişisel veri yabancı platformda saklanmaz.
+- Saklanan: DOI başına okuma sonucu (durum, kaynak, makalede basılı yazar e-postaları ve adları, not,
+  bağlantı) ve açık erişim bilgisi. Makale metni/PDF saklanmaz. Elle yüklenen PDF'lerin sonucu da saklanır.
+- **Saklama süreleri (KVKK, kullanıcı kararı: en çok 2 yıl):** okunan makale 2 yıl, kalıcı engelli
+  (403, bot doğrulaması, robots.txt) 30 gün, açık erişim bilgisi 90 gün; geçici hatalar hiç saklanmaz.
+  Süresi dolan kayıtlar günde bir silinir (`purge_if_due`). Arayüzde ve sunucu formunda saklama notu var.
+- Web süreci ve işçi aynı dosyayı paylaşır (WAL, her çağrı kendi bağlantısını açıp kapatır; Windows'ta
+  kapanmayan bağlantı dosyayı kilitliyordu). Yarıda kalıp sürdürülen işin okudukları da önbelleğe yazılır.
+- Boyut: kayıt başına ~270 bayt; 1 milyon makale ~300 MB disk, belleğe yüklenmez.
+
 ## Verilmiş kararlar
 
 - **Tam otomasyon (Scopus API) şimdilik yok.** Araştırma özeti (2026-12):
@@ -197,6 +215,7 @@ python tests/test_parser.py
 python tests/test_query.py
 python tests/test_fulltext.py
 python tests/test_server.py      # Excel'i geri okumak için openpyxl ister (yalnız test)
+python tests/test_cache.py
 python -m doctest scopus_query.py
 ```
 
