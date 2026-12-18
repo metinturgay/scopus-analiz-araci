@@ -1,9 +1,12 @@
 """Açık erişimli makalelerin tam metninden yazar e-postaları (3. sekme).
 
 Streamlit'e bağımlı değildir. Akış:
-  1. lookup_open_access  OpenAlex'ten DOI başına açık erişim durumu, lisans ve tam metin bağlantıları
-  2. process_paper       yalnız açık erişimli makale için tam metni kibarca alır:
-                         Europe PMC JATS XML -> PDF -> (PDF bağlantısı yoksa) dergi sayfası
+  1. lookup_open_access  OpenAlex'ten DOI başına açık erişim durumu, lisans ve tam metin bağlantıları;
+                         ardından PubMed Central'daki makalelerin JATS XML'i NCBI'nin resmî API'lerinden
+                         toplu alınır (200 DOI / 25 makale tek istek, saniyede en çok 3 istek)
+  2. process_paper       yalnız açık erişimli makale için: PMC'den gelen e-postalar varsa onlar;
+                         yoksa PDF -> (PDF bağlantısı yoksa) dergi sayfası. Siteler kibarca gezilir:
+                         aynı siteye tek istek, en az 1 sn ara, robots.txt ve Crawl-delay'e uyulur.
                          Engellenirse (403, robots.txt, bot doğrulama sayfası) aşmaya çalışmaz;
                          makale "tarayıcıda açın" olarak işaretlenir ve kullanıcı PDF'i kendisi yükler.
   3. emails_from_*       metinden e-postalar ve varsa kime ait oldukları
@@ -46,12 +49,21 @@ from scopus_parser import (
 USER_AGENT = ("UluslararasiPartnerBulucu/1.0 (+https://scopus-twinning.streamlit.app; "
               "academic use, open-access full text only)")
 OPENALEX = "https://api.openalex.org/works"
-EUROPE_PMC_XML = "https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
+# NCBI resmî API'leri (programlar için; kullanım koşulu: anahtarsız saniyede en çok 3 istek, tool adı).
+# Web sayfaları robots.txt ile tarayıcılara kapalıdır; yalnız bu iki API uç noktası kullanılır.
+NCBI_IDCONV = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
+NCBI_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+NCBI_TOOL = "UluslararasiPartnerBulucu"
+NCBI_INTERVAL = 0.4
+MAX_CRAWL_DELAY = 30  # robots.txt bundan uzun bekleme isterse o site hiç okunmaz
+PMC_ID_RE = re.compile(r"\bPMC(\d{1,10})\b")
+_NCBI_HOSTS = ("ncbi.nlm.nih.gov", "europepmc.org")  # PDF/sayfa bağlantıları robots.txt ile kapalı
 
 SOURCE_SCOPUS = "Scopus yazışma adresi"
 SOURCE_FULLTEXT = "Makale tam metni"
 SOURCE_UPLOAD = "Yüklenen PDF"
 
+SOURCE_PMC = "PubMed Central XML"
 ST_OK = "Okundu"
 ST_BLOCKED = "Tarayıcıda açın"
 ST_CLOSED = "Kapalı erişim"
@@ -104,26 +116,103 @@ def _get_json(url: str, timeout: int = 60) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+def _get_bytes(url: str, timeout: int = 90) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _pmcid_in(*texts) -> str:
+    for t in texts:
+        m = PMC_ID_RE.search(t or "")
+        if m:
+            return "PMC" + m.group(1)
+    return ""
+
+
 def _oa_info(work: dict) -> dict:
     oa = work.get("open_access") or {}
     best = work.get("best_oa_location") or {}
     locations = [best] + list(work.get("locations") or [])
     pdfs = list(dict.fromkeys(l["pdf_url"] for l in locations if l and l.get("pdf_url")))
     landing = best.get("landing_page_url") or ((work.get("primary_location") or {}).get("landing_page_url"))
-    pmcid = ((work.get("ids") or {}).get("pmcid") or "").rstrip("/").rsplit("/", 1)[-1]
+    pmcid = _pmcid_in((work.get("ids") or {}).get("pmcid"),
+                      *(l.get(k) for l in locations if l for k in ("pdf_url", "landing_page_url")))
     return {
         "is_oa": bool(oa.get("is_oa")),
         "oa_status": oa.get("oa_status") or "",
         "license": best.get("license") or "",
         "pdf_urls": pdfs,
         "landing": landing or "",
-        "pmcid": pmcid if pmcid.upper().startswith("PMC") else "",
+        "pmcid": pmcid,
     }
 
 
+def pmc_ids_for(dois, get_json=_get_json, batch: int = 200, pause: float = NCBI_INTERVAL, progress=None) -> dict[str, str]:
+    """DOI -> PMCID (NCBI ID dönüştürücü; 200 DOI tek istek)."""
+    out: dict[str, str] = {}
+    dois = list(dois)
+    for i in range(0, len(dois), batch):
+        q = {"ids": ",".join(dois[i:i + batch]), "format": "json", "tool": NCBI_TOOL}
+        try:
+            data = get_json(f"{NCBI_IDCONV}?{urllib.parse.urlencode(q)}")
+        except Exception:  # noqa: BLE001
+            data = {}
+        for rec in data.get("records", []):
+            doi, pmcid = normalize_doi(rec.get("doi") or rec.get("requested-id")), rec.get("pmcid") or ""
+            if doi and pmcid.startswith("PMC"):
+                out[doi] = pmcid
+        if progress:
+            progress(min(i + batch, len(dois)), len(dois))
+        if pause:
+            time.sleep(pause)
+    return out
+
+
+_ARTICLE_RE = re.compile(rb"<article[\s>].*?</article>", re.S)
+_ARTICLE_PMC_RE = re.compile(rb'<article-id pub-id-type="pmc(?:id)?">\s*(?:PMC)?(\d+)\s*</article-id>')
+
+
+def split_pmc_articleset(xml: bytes) -> dict[str, bytes]:
+    """efetch çıktısını (pmc-articleset) PMCID -> tek makale XML'ine böler."""
+    out = {}
+    for m in _ARTICLE_RE.finditer(xml):
+        art = m.group(0)
+        idm = _ARTICLE_PMC_RE.search(art[:20000])
+        if idm:
+            out["PMC" + idm.group(1).decode()] = art
+    return out
+
+
+def fetch_pmc_emails(pmcids, get_bytes=_get_bytes, batch: int = 25, pause: float = NCBI_INTERVAL,
+                     progress=None) -> dict[str, list[list[str]]]:
+    """PMCID -> [[e-posta, ad], ...] (NCBI efetch; 25 makale tek istek). Alınamayan makale sözlükte olmaz."""
+    out: dict[str, list[list[str]]] = {}
+    pmcids = list(dict.fromkeys(pmcids))
+    for i in range(0, len(pmcids), batch):
+        part = pmcids[i:i + batch]
+        q = {"db": "pmc", "id": ",".join(p[3:] for p in part), "tool": NCBI_TOOL}
+        try:
+            articles = split_pmc_articleset(get_bytes(f"{NCBI_EFETCH}?{urllib.parse.urlencode(q)}"))
+        except Exception:  # noqa: BLE001 - bu parti PDF yolundan denenir
+            articles = {}
+        for pmcid, art in articles.items():
+            try:
+                out[pmcid] = [list(x) for x in emails_from_jats(art)]
+            except Exception:  # noqa: BLE001
+                continue
+        if progress:
+            progress(min(i + batch, len(pmcids)), len(pmcids))
+        if pause:
+            time.sleep(pause)
+    return out
+
+
 def lookup_open_access(dois, get_json=_get_json, batch: int = 50, pause: float = 0.15,
-                       progress=None) -> dict[str, dict]:
-    """DOI listesi için OpenAlex bilgisi. Bulunamayan DOI sözlükte yer almaz."""
+                       progress=None, get_bytes=_get_bytes, pmc: bool = True) -> dict[str, dict]:
+    """DOI listesi için OpenAlex bilgisi, ardından PMC'deki makalelerin e-postaları (toplu, resmî API).
+
+    progress(done, total, label). Ne OpenAlex'te ne PMC'de olan DOI sözlükte yer almaz."""
     clean = sorted({d for d in (normalize_doi(x) for x in dois) if d and "," not in d and "|" not in d})
     out: dict[str, dict] = {}
     for i in range(0, len(clean), batch):
@@ -139,9 +228,21 @@ def lookup_open_access(dois, get_json=_get_json, batch: int = 50, pause: float =
             if doi:
                 out[doi] = _oa_info(work)
         if progress:
-            progress(min(i + batch, len(clean)), len(clean))
+            progress(min(i + batch, len(clean)), len(clean), "OpenAlex")
         if pause:
             time.sleep(pause)
+    if not pmc or not clean:
+        return out
+
+    step = (lambda label: (lambda d, t: progress(d, t, label))) if progress else (lambda label: None)
+    for doi, pmcid in pmc_ids_for(clean, get_json, progress=step("PubMed Central kimlikleri")).items():
+        info = out.setdefault(doi, {"is_oa": True, "oa_status": "", "license": "", "pdf_urls": [],
+                                    "landing": "", "pmcid": ""})
+        info["pmcid"] = pmcid
+        info["is_oa"] = True  # PMC'deki makale herkese açıktır
+    by_pmc = {info["pmcid"]: info for info in out.values() if info.get("pmcid")}
+    for pmcid, emails in fetch_pmc_emails(by_pmc, get_bytes, progress=step("PubMed Central XML")).items():
+        by_pmc[pmcid]["pmc_emails"] = emails
     return out
 
 
@@ -174,6 +275,7 @@ class PoliteFetcher:
         self._locks: dict[str, threading.Lock] = {}
         self._last: dict[str, float] = {}
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
+        self._delay: dict[str, float] = {}
         self._guard = threading.Lock()
 
     def _lock_for(self, host: str) -> threading.Lock:
@@ -199,7 +301,8 @@ class PoliteFetcher:
             return e.code, b""
 
     def _wait(self, host: str) -> None:
-        delay = self.min_interval - (time.monotonic() - self._last.get(host, -1e9))
+        gap = max(self.min_interval, self._delay.get(host, 0))
+        delay = gap - (time.monotonic() - self._last.get(host, -1e9))
         if delay > 0:
             time.sleep(delay)
         self._last[host] = time.monotonic()
@@ -219,6 +322,11 @@ class PoliteFetcher:
             except Exception:  # noqa: BLE001 - robots.txt okunamazsa kısıt yok sayılır
                 rp = None
             self._robots[host] = rp
+            if rp is not None:
+                try:
+                    self._delay[host] = float(rp.crawl_delay(USER_AGENT) or 0)
+                except (TypeError, ValueError):
+                    self._delay[host] = 0
         rp = self._robots[host]
         return rp is None or rp.can_fetch(USER_AGENT, url)
 
@@ -232,6 +340,8 @@ class PoliteFetcher:
             try:
                 if not self._allowed(url, host):
                     return Fetched(False, reason="robots.txt izin vermiyor")
+                if self._delay.get(host, 0) > MAX_CRAWL_DELAY:
+                    return Fetched(False, reason="robots.txt izin vermiyor (çok uzun bekleme istiyor)")
                 self._wait(host)
                 status, data = self._raw(url, accept)
             except TimeoutError:
@@ -447,15 +557,15 @@ def process_paper(doi: str, info: dict | None, fetcher) -> dict:
         return result
 
     notes = []
-    if info.get("pmcid"):
-        got = fetcher.get(EUROPE_PMC_XML.format(pmcid=info["pmcid"]), "xml")
-        if got.ok:
-            result.update(status=ST_OK, source="Europe PMC XML", emails=emails_from_jats(got.data))
-            return result
-        notes.append(f"XML: {got.reason}")
+    if info.get("pmc_emails"):
+        result.update(status=ST_OK, source=SOURCE_PMC, emails=[tuple(x) for x in info["pmc_emails"]])
+        return result
 
-    pdf_urls = list(info.get("pdf_urls") or [])[:2]
-    if not pdf_urls and info.get("landing"):
+    def open_url(u):
+        return u and not any(h in urllib.parse.urlsplit(u).netloc.lower() for h in _NCBI_HOSTS)
+
+    pdf_urls = [u for u in (info.get("pdf_urls") or []) if open_url(u)][:2]
+    if not pdf_urls and open_url(info.get("landing")):
         page = fetcher.get(info["landing"], "html")
         if page.ok:
             emails, pdf_url = parse_landing_page(page.data)
@@ -479,6 +589,9 @@ def process_paper(doi: str, info: dict | None, fetcher) -> dict:
             return result
         notes.append(f"PDF: {got.reason}")
 
+    if "pmc_emails" in info:  # PMC'den okundu ama e-posta yok; başka kaynak da yoksa sonuç budur
+        result.update(status=ST_OK, source=SOURCE_PMC, emails=[])
+        return result
     result["status"] = ST_BLOCKED
     result["note"] = "; ".join(notes) or "tam metin bağlantısı yok"
     return result

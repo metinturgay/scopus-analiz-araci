@@ -1,0 +1,74 @@
+#!/bin/bash
+# Uluslararası Partner Bulucu (kurum sunucusu) denetimi.
+#   partner-bul-ctl start|stop|restart|status [web|worker]   (bileşen verilmezse ikisi de)
+# web: Streamlit (127.0.0.1:8501, yol /partner-bul; dışarıya OpenLiteSpeed vekil bağlamıyla açılır)
+# worker: e-postayla teslim edilen işleri yürüten işçi (worker.py)
+# "stop" elle durdurma işareti bırakır; bekçi bu bileşene dokunmaz. "start" işareti kaldırır.
+set -euo pipefail
+ROOT="$HOME/partner-bul"
+APP="$ROOT/app"
+PY="$ROOT/venv/bin/python"
+RUN="$ROOT/run"
+LOGS="$ROOT/logs"
+PORT=8501
+BASE=partner-bul
+export PARTNER_JOBS_DIR="$ROOT/jobs"
+export PARTNER_MAIL_FROM="noreply@ardek.selcuk.edu.tr"
+export PYTHONUNBUFFERED=1
+mkdir -p "$RUN" "$LOGS" "$PARTNER_JOBS_DIR"
+
+pid_of() {  # çalışıyorsa PID'i yazar
+  local f="$RUN/$1.pid"
+  [[ -f $f ]] && kill -0 "$(cat "$f")" 2>/dev/null && cat "$f"
+}
+
+start_one() {
+  local c=$1
+  rm -f "$RUN/$c.stopped"
+  if pid_of "$c" >/dev/null; then echo "$c zaten çalışıyor (PID $(pid_of "$c"))"; return 0; fi
+  cd "$APP"
+  if [[ $c == web ]]; then
+    setsid nohup "$PY" -m streamlit run app.py --server.address 127.0.0.1 --server.port $PORT \
+      --server.baseUrlPath $BASE --server.headless true --browser.gatherUsageStats false \
+      >>"$LOGS/web.log" 2>&1 </dev/null &
+  else
+    setsid nohup "$PY" worker.py >>"$LOGS/worker.log" 2>&1 </dev/null &
+  fi
+  echo $! >"$RUN/$c.pid"
+  sleep 2
+  if pid_of "$c" >/dev/null; then echo "$c başladı (PID $(pid_of "$c"))"; else echo "$c başlamadı; $LOGS/$c.log'a bakın" >&2; return 1; fi
+}
+
+stop_one() {
+  local c=$1 pid
+  touch "$RUN/$c.stopped"
+  if ! pid=$(pid_of "$c"); then echo "$c çalışmıyor"; rm -f "$RUN/$c.pid"; return 0; fi
+  kill "$pid"
+  for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
+  rm -f "$RUN/$c.pid"
+  echo "$c durduruldu"
+}
+
+status_one() {
+  local c=$1
+  if pid_of "$c" >/dev/null; then echo "$c: çalışıyor (PID $(pid_of "$c"))"
+  elif [[ -f $RUN/$c.stopped ]]; then echo "$c: elle durduruldu"
+  else echo "$c: çalışmıyor"; fi
+}
+
+cmd=${1:-status}
+parts=${2:-"web worker"}
+for c in $parts; do
+  case $cmd in
+    start) start_one "$c" ;;
+    stop) stop_one "$c" ;;
+    restart) stop_one "$c"; start_one "$c" ;;
+    status) status_one "$c" ;;
+    *) echo "kullanım: $0 start|stop|restart|status [web|worker]" >&2; exit 2 ;;
+  esac
+done
+if [[ $cmd == status ]]; then
+  printf "sağlık: "; curl -s -m 5 "http://127.0.0.1:$PORT/$BASE/_stcore/health" || echo "yanıt yok"; echo
+  printf "kuyruk: "; ls "$PARTNER_JOBS_DIR" 2>/dev/null | grep -vc '^\.' || true
+fi

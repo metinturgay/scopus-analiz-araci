@@ -1,0 +1,42 @@
+#!/bin/bash
+# Partner Bulucu bekçisi: CyberPanel Cron Jobs her 5 dakikada bir çağırır.
+#   */5 * * * * /home/ardekstats.selcuk.edu.tr/partner-bul/bin/partner-bul-watchdog
+# Çalışmayan bileşeni başlatır (elle durdurulana dokunmaz). Web yanıt vermiyorsa art arda ikinci
+# denetimde yeniden başlatır. Yalnız bir şey yaptığında logs/watchdog.log'a yazar. Günlükler 20 MB'ı
+# geçince kırpılır.
+set -uo pipefail
+ROOT="$HOME/partner-bul"
+RUN="$ROOT/run"
+LOGS="$ROOT/logs"
+CTL="$ROOT/bin/partner-bul-ctl"
+LOG="$LOGS/watchdog.log"
+[[ -x $CTL && -d $RUN ]] || exit 0
+exec 9>"$RUN/watchdog.lock"
+flock -n 9 || exit 0
+
+date -u '+%F %T UTC' >"$RUN/watchdog.last"  # cron'un gerçekten çalıştığını görmek için
+
+note() { echo "[$(date -u '+%F %T') UTC] $*" >>"$LOG"; }
+alive() { [[ -f $RUN/$1.pid ]] && kill -0 "$(cat "$RUN/$1.pid")" 2>/dev/null; }
+
+for f in "$LOGS"/*.log; do
+  [[ -f $f && $(stat -c %s "$f") -gt $((20 * 1024 * 1024)) ]] && { tail -c 5M "$f" >"$f.tmp" && mv "$f.tmp" "$f"; }
+done
+
+for c in web worker; do
+  [[ -f $RUN/$c.stopped ]] && continue
+  if ! alive "$c"; then
+    note "$c çalışmıyordu; başlatılıyor: $("$CTL" start "$c" 2>&1 | tr '\n' ' ')"
+  fi
+done
+
+if [[ ! -f $RUN/web.stopped ]] && alive web; then
+  if curl -s -m 10 http://127.0.0.1:8501/partner-bul/_stcore/health | grep -q ok; then
+    rm -f "$RUN/web.health-fail"
+  elif [[ -f $RUN/web.health-fail ]]; then
+    rm -f "$RUN/web.health-fail"
+    note "web iki denetimdir yanıt vermiyor; yeniden başlatılıyor: $("$CTL" restart web 2>&1 | tr '\n' ' ')"
+  else
+    touch "$RUN/web.health-fail"
+  fi
+fi

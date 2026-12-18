@@ -24,6 +24,9 @@ Kaynak, kullanıcının kendi kurum hesabıyla Scopus'tan indirdiği CSV dışa 
 | `scopus_parser.py` | CSV okuma, yazışma adresi ayrıştırma, yazar eşleştirme, ülke normalizasyonu, tekilleştirme. Streamlit'e bağımlı değildir. |
 | `scopus_query.py` | Anahtar kelimelerden Scopus gelişmiş arama sorgusu ve sonuç bağlantısı üretir. |
 | `fulltext.py` | 3. sekme: OpenAlex açık erişim sorgusu, kibar indirici, PDF/XML/dergi sayfasından e-posta ayıklama ve yazara bağlama. Streamlit'e bağımlı değildir. |
+| `report.py` | Kişi listesinin süzülmesi (`build_people`), Excel (`to_excel`), siteler arası sıralama. Arayüz ve işçi ortak kullanır. |
+| `jobs.py`, `worker.py`, `mailer.py` | Sunucu modu: iş kuyruğu, arka plan işçisi, e-posta (aşağıda "Kurum sunucusu"). |
+| `deploy/server/partner-bul-{ctl,watchdog}` | Sunucuda başlat/durdur ve bekçi betikleri. |
 | `tools/elsevier_api_test.py` | Elsevier API anahtarı erişim testi (aşağıda). |
 | `tests/test_parser.py`, `tests/test_query.py`, `tests/test_fulltext.py`, `tests/test_api_tool.py` | Uydurma verilerle birim testleri; ağ kullanmaz. |
 | `.streamlit/config.toml` | Dosya başına yükleme sınırı (`maxUploadSize = 500` MB). |
@@ -90,7 +93,9 @@ Bu sekme 2. sekmede yüklenen makalelerden **yalnız açık erişimli** olanlar�
 
 ```
 DOI'ler -> lookup_open_access (OpenAlex, 50'li partiler, anahtarsız)
-  açık erişim -> process_paper:  Europe PMC JATS XML (PMCID varsa) -> PDF (en çok 2 bağlantı)
+           -> PubMed Central: NCBI ID dönüştürücü (200 DOI/istek) + efetch JATS (25 makale/istek),
+              e-postalar oa[doi]["pmc_emails"] içine; PMC'deki makale açık sayılır
+  açık erişim -> process_paper:  pmc_emails doluysa ağ isteği yok -> PDF (en çok 2 bağlantı)
                                   -> PDF bağlantısı yoksa dergi sayfası (citation_author_email etiketleri)
                engellenirse     -> "Tarayıcıda açın": kullanıcı bağlantıyı kendi tarayıcısında açar,
                                    PDF'i kaydedip sekmeye yükler; makale PDF'teki DOI'den (yoksa başlıktan) bulunur
@@ -100,7 +105,15 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
               "Tam metin: yazara bağlandı" ya da "Tam metin: yazar belirsiz", Kaynak sütunu
 ```
 
-- **Kibarlık kuralları (değiştirmeyin):** aynı siteye aynı anda tek istek ve en az 1 sn ara, robots.txt'ye
+- **PMC yolu (2026-12-18):** Europe PMC `fullTextXML` yanıt vermiyordu; NCBI'nin resmî API'leri kullanılır.
+  NCBI web sayfaları robots.txt ile kapalıdır, yalnız iki API uç noktası (idconv, efetch) NCBI kullanım
+  koşuluyla (saniyede ≤3 istek, `tool` adı; e-posta parametresi gönderilmez) çağrılır; ncbi/europepmc PDF
+  bağlantıları hiç denenmez. Ölçüm (10.173 DOI'lik iş): 767 makale PMC'de, 82 istek / ~3,5 dk; 346'sı
+  MDPI kuyruğundan çıktı; eski yolda engellenen 211 makale e-posta verdi; e-posta sayısı PDF ile aynı.
+- **Sıralama:** `report.prioritize` — PMC'den hazır gelenler önce, sonra Scopus'ta e-postası bilinmeyen
+  yazar sayısına göre katmanlar (≥6, 3-5, 1-2, 0), her katman siteler arasında dağıtılır.
+- **Kibarlık kuralları (değiştirmeyin):** aynı siteye aynı anda tek istek ve en az 1 sn ara (robots.txt
+  `Crawl-delay` daha uzunsa o; 30 sn'yi aşarsa site okunmaz — arXiv 15 sn ister), robots.txt'ye
   uyulur, 403/429 ve bot doğrulama sayfası (PDF yerine HTML) "engellendi" sayılır ve **aşılmaya çalışılmaz**.
   Kullanıcının tarayıcısı otomatik sürülmez; tamamlama elle açma + PDF yükleme ile yapılır. Abonelikli
   makaleler kurum lisansı gereği toplu indirilmez (kurumun IP aralığı engellenebilir).
@@ -135,6 +148,31 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
 - Streamlit notu: sekmelerden biri `st.stop()` çağırırsa sonraki sekmeler hiç çizilmez; bu yüzden sekmeler
   fonksiyon olarak yazılıp `return` ile çıkar. Sekme adındaki "1." Markdown'da liste sayılır, `1\\.` yazılır.
 
+## Kurum sunucusu (sunucu modu, 2026-12-18)
+
+Aynı kod iki yerde çalışır. `PARTNER_JOBS_DIR` tanımlı değilse (Streamlit Cloud) davranış değişmez.
+Tanımlıysa 2. sekmede **"Sunucuda işle, sonucu e-postayla al"** bölümü çıkar: CSV'ler iş klasörüne yazılır,
+tarayıcı kapansa da `worker.py` işi yürütür, tam Excel (Kişiler, Ülke Özeti, Okunamayan Makaleler) e-postayla gider.
+
+- Adres: https://ardek.selcuk.edu.tr/partner-bul (OpenLiteSpeed vekil bağlamı → 127.0.0.1:8501, websocket
+  `/partner-bul/_stcore/stream`). Süreçler `ardek4026` kullanıcısıyla, `~/partner-bul/{app,venv,jobs,logs,run,bin}`.
+  Yönetim: `~/partner-bul/bin/partner-bul-ctl start|stop|restart|status [web|worker]`; bekçi
+  `partner-bul-watchdog` CyberPanel Cron Jobs'tan her 5 dk (ardekstats sitesi altında; `run/watchdog.last`
+  son çalışmayı gösterir). Kod şimdilik `scp` ile kopyalanır (app/ ve bin/); güncellemede `partner-bul-ctl restart`.
+- E-posta: **kimlik doğrulamalı SMTP** (posta.selcuk.edu.tr:587, STARTTLS). Sunucunun kendi postfix'i
+  KULLANILAMAZ: mailgateway.selcuk.edu.tr bu IP'yi reddediyor (`550 … blocked using TrendAI Email Reputation
+  Services`, 18.12.2026; ters DNS de yok) ve sendmail reddi sonradan bildirdiği için posta sessizce kaybolur.
+  Hesap bilgisi yalnız sunucuda `~/partner-bul/smtp.conf` (izin 600; örnek `smtp.conf.ornek`); depoya ve
+  koda girmez, Claude yazmaz. Gönderilemeyen sonuç `jobs/.giden/*.eml`'de bekler, 5 dakikada bir yeniden
+  denenir, 7 gün sonra silinir. Alıcı yalnız `@selcuk.edu.tr` (ve alt alan adları) — liste kişisel veri.
+  Ek sınırı 20 MB.
+- Kuyruk kuralları (`jobs.py`): toplam 20, adres başına 3 etkin iş. İşçi tektir (flock), işler sırayla;
+  tam metin sonuçları dakikada bir `results.json`'a yazılır, yeniden başlayınca sürer; 3 kez yarıda kalan iş
+  başarısız sayılır (elle durdurma sayılmaz, SIGTERM). İş bitince (başarılı/başarısız) klasör silinir;
+  günlüğe e-posta adresi yazılmaz. Geçici hatalar bir kez yeniden denenir.
+- Sunucunun çıkış IP'si kampüs adresidir: tam metin istekleri üniversite adına gider; kibarlık kuralları
+  burada daha da önemli.
+
 ## Verilmiş kararlar
 
 - **Tam otomasyon (Scopus API) şimdilik yok.** Araştırma özeti (2026-12):
@@ -158,6 +196,7 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
 python tests/test_parser.py
 python tests/test_query.py
 python tests/test_fulltext.py
+python tests/test_server.py      # Excel'i geri okumak için openpyxl ister (yalnız test)
 python -m doctest scopus_query.py
 ```
 

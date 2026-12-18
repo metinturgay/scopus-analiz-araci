@@ -1,10 +1,7 @@
-import io
 import threading
 import time
-import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
-from itertools import zip_longest
 
 import pandas as pd
 import streamlit as st
@@ -26,19 +23,16 @@ from fulltext import (
 )
 from scopus_parser import (
     ALL_COUNTRIES,
-    MATCH_CORR_ONLY,
     MATCH_TEXT_AUTHOR,
-    MATCH_TEXT_ONLY,
     TWINNING_COUNTRIES,
     canonical_country,
     combine_exports,
-    deduplicate,
     extract_contacts,
-    TR_COUNTRY,
     paper_key,
     read_scopus_csv,
-    sort_people,
 )
+from jobs import ALLOWED_DOMAIN, create_job, jobs_dir, queue_position, read_json, valid_recipient
+from report import MODE_ALL, MODE_NO_TR, MODE_SELECT, build_people, paper_scores, prioritize, to_excel
 from scopus_query import (
     DOC_TYPES,
     SEARCH_FIELDS,
@@ -55,9 +49,6 @@ APP_TITLE = "Uluslararası Partner Bulucu"
 
 st.set_page_config(page_title=APP_TITLE, layout="wide", page_icon="🌍")
 
-MODE_ALL = "Tüm dünya"
-MODE_NO_TR = "Tüm dünya (Türkiye hariç)"
-MODE_SELECT = "Ülke seçimi"
 
 
 # --------------------------------------------------------------------------- #
@@ -88,32 +79,6 @@ def analyse(keys: tuple[tuple[str, int, str], ...], _files):
         "missing_author_cols": [c for c in ("Authors", "Author full names", "Authors with affiliations") if c not in papers.columns],
     }
     return contacts, stats, problems, papers
-
-
-def to_excel(people: pd.DataFrame) -> bytes:
-    widths = {
-        "Yazar Adı": 28, "Ad": 18, "Soyad": 18, "E-posta": 32, "Ülke": 16, "Kurum": 55,
-        "Scopus Yazar ID": 16, "Scopus Profili": 30, "Eşleşme": 20, "Makale Sayısı": 13,
-        "Son Makale Yılı": 14, "Son Makale Başlığı": 60, "Son Makale DOI": 28, "Makaleler": 80,
-        "Makale Başlığı": 60, "Yıl": 8, "DOI": 28, "EID": 22, "Kaynak": 24,
-    }
-    output = io.BytesIO()
-    options = {"strings_to_formulas": False, "strings_to_urls": False}
-    with pd.ExcelWriter(output, engine="xlsxwriter", engine_kwargs={"options": options}) as writer:
-        people.to_excel(writer, index=False, sheet_name="Kişiler")
-        sheet = writer.sheets["Kişiler"]
-        for i, col in enumerate(people.columns):
-            sheet.set_column(i, i, widths.get(col, 15))
-        sheet.freeze_panes(1, 0)
-        if len(people):
-            sheet.autofilter(0, 0, len(people), len(people.columns) - 1)
-
-        summary = (people["Ülke"].replace("", "(bilinmiyor)").value_counts()
-                   .rename_axis("Ülke").reset_index(name="Kişi Sayısı"))
-        summary.to_excel(writer, index=False, sheet_name="Ülke Özeti")
-        writer.sheets["Ülke Özeti"].set_column(0, 0, 28)
-        writer.sheets["Ülke Özeti"].set_column(1, 1, 12)
-    return output.getvalue()
 
 
 def add_twinning():
@@ -158,21 +123,6 @@ def sidebar_filters(data) -> dict:
                                             "yazışma adresindeki ad ve adresle listelenir (\"Yalnız yazışma adresi\"). "
                                             "3. sekmede yazarı belirlenemeyen tam metin e-postalarını da kapsar.")
     return {"mode": mode, "selected": selected, "one_row": one_row, "keep_corr_only": keep_corr_only}
-
-
-def build_people(contacts: pd.DataFrame, f: dict) -> pd.DataFrame:
-    filtered = contacts
-    if not f["keep_corr_only"]:
-        filtered = filtered[~filtered["Eşleşme"].isin([MATCH_CORR_ONLY, MATCH_TEXT_ONLY])]
-    if f["mode"] == MODE_NO_TR:  # is_turkish'in vektörel hali (satır satır apply büyük veride yavaş)
-        turkish = (filtered["Ülke"] == TR_COUNTRY) | filtered["E-posta"].astype(str).str.lower().str.endswith(".tr")
-        filtered = filtered[~turkish]
-    elif f["mode"] == MODE_SELECT:
-        wanted = {s.casefold() for s in f["selected"]}
-        filtered = filtered[filtered["Ülke"].str.casefold().isin(wanted)]
-    if f["one_row"]:
-        return deduplicate(filtered)
-    return sort_people(filtered.drop(columns=["EID"]))
 
 
 def people_for(slot: str, key, contacts, f: dict) -> pd.DataFrame:
@@ -230,6 +180,53 @@ def _fmt(n: int) -> str:
 # 2. sekme
 # --------------------------------------------------------------------------- #
 
+def render_server_job(data, f: dict) -> None:
+    """Sunucu modu (PARTNER_JOBS_DIR tanımlı): iş kuyruğa yazılır, sonuç e-postayla gider."""
+    root = jobs_dir()
+    if root is None:
+        return
+    with st.container(border=True):
+        st.markdown("**Sunucuda işle, sonucu e-postayla al**")
+        st.caption("Büyük dosyalar için: işlem sunucuda sürer, tarayıcıyı kapatabilirsiniz. Bitince tam Excel "
+                   f"(Scopus sorumlu yazarları ve isterseniz tam metinden diğer yazarlar) yalnız @{ALLOWED_DOMAIN} "
+                   "adreslerine gönderilir. Kenar çubuğundaki ülke ve liste ayarları uygulanır; dosyalarınız "
+                   "iş bitince sunucudan silinir.")
+        sent = st.session_state.get("server_job")
+        if sent and sent["key"] == data["key"]:
+            pos = queue_position(root, sent["id"])
+            meta = read_json(root / sent["id"] / "meta.json", {})
+            if meta.get("status") == "running":
+                where = f"işleniyor: {meta.get('progress', '')}"
+            else:
+                where = f"sırada {pos}. iş" if pos else "tamamlandı; e-postanızı kontrol edin"
+            st.success(f"İşiniz alındı (kimlik: {sent['id']}, {where}). Sonuç {sent['email']} adresine gelecek.")
+            return
+        papers = data["papers"]
+        n_doi = int(papers["DOI"].notna().sum()) if "DOI" in papers.columns else 0
+        hours = n_doi * 0.55 / 2.5 / 3600  # ~%55 açık erişim, saniyede ~2,5 makale
+        with st.form("server_job_form", border=False):
+            email = st.text_input("Sonucun gönderileceği e-posta", placeholder=f"ad.soyad@{ALLOWED_DOMAIN}")
+            fulltext = st.checkbox(
+                "Tam metinden diğer yazarları da ara (3. sekmedeki işlem)", value=True,
+                help=f"Bu dosyalarda tahmini süre: {max(1, round(hours * 60))} dk" if hours < 1 else
+                     f"Bu dosyalarda tahmini süre: yaklaşık {hours:.1f} saat")
+            submitted = st.form_submit_button("Sunucuda işlemeyi başlat", type="primary")
+        if submitted:
+            if f["mode"] == MODE_SELECT and not f["selected"]:
+                st.error("Kenar çubuğundan en az bir ülke seçin.")
+            elif not valid_recipient(email):
+                st.error(f"Geçerli bir @{ALLOWED_DOMAIN} adresi girin.")
+            else:
+                try:
+                    with st.spinner("Dosyalar sunucuya kaydediliyor…"):
+                        meta = create_job(root, [(u.name, u) for u in data["files"]], email, f, fulltext)
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    st.session_state["server_job"] = {"key": data["key"], "id": meta["id"], "email": meta["email"]}
+                    st.rerun()
+
+
 def render_analyse(data, f: dict) -> None:
     if not data:
         st.info("Başlamak için en az bir Scopus CSV dosyası yükleyin.")
@@ -254,6 +251,7 @@ def render_analyse(data, f: dict) -> None:
     m4.metric("Listelenen kişi", _fmt(len(people)))
     if stats["duplicates"]:
         st.caption(f"Dosyalar arasında tekrar eden {stats['duplicates']} makale bir kez sayıldı.")
+    render_server_job(data, f)
     if f["mode"] == MODE_SELECT and not f["selected"]:
         st.info("Kenar çubuğundan en az bir ülke seçin.")
         return
@@ -274,30 +272,14 @@ metnini okuyup bu e-postaları bulur ve listeye ekler.
 
 1. **Açık erişim durumu:** makaleler OpenAlex'te sorgulanır; abonelikli makaleler hiç indirilmez
    (kurum lisansları toplu indirmeyi yasaklar).
-2. **Otomatik okuma:** açık erişimli makalelerin PDF'i ya da XML'i, her siteye saniyede en fazla bir
-   istekle okunur. Bot korumasına takılan makale zorlanmaz, bir sonraki adıma bırakılır.
+2. **Otomatik okuma:** PubMed Central'daki makaleler NCBI'nin resmî servisinden toplu ve hızlı alınır;
+   diğerlerinin PDF'i her siteye saniyede en fazla bir istekle okunur. En çok yeni adres verebilecek
+   makaleler önce okunur. Bot korumasına takılan makale zorlanmaz, bir sonraki adıma bırakılır.
 3. **Tarayıcınızla tamamlama:** takılan makaleleri bağlantılarından kendi tarayıcınızda açıp PDF
    olarak kaydedin ve buraya yükleyin. Hangi makale olduğu PDF'teki DOI'den bulunur.
 
 Bulunan adresler kişisel veridir: tek tek iletişim için kullanın, toplu e-posta göndermeyin ve listeyi paylaşmayın.
 """
-
-
-def _host(url: str) -> str:
-    return urllib.parse.urlsplit(url).netloc.lower()
-
-
-def _interleave_by_host(dois: list[str], oa: dict) -> list[str]:
-    """Aynı siteye art arda istek düşmesin diye makaleleri siteler arasında sırayla dizer."""
-    groups: dict[str, list[str]] = {}
-    for d in dois:
-        info = oa[d]
-        first = (["https://www.ebi.ac.uk/"] if info.get("pmcid") else []) + info["pdf_urls"] + [info.get("landing") or ""]
-        groups.setdefault(_host(first[0]), []).append(d)
-    ordered = []
-    for batch in zip_longest(*groups.values()):
-        ordered.extend(d for d in batch if d)
-    return ordered
 
 
 JOB_WORKERS = 8           # siteler arasında paralel; aynı siteye yine tek istek (PoliteFetcher)
@@ -472,7 +454,7 @@ def render_fulltext(data, f: dict) -> None:
         if st.button("Açık erişim durumunu sorgula", type="primary", disabled=not dois):
             bar = st.progress(0.0, text="OpenAlex sorgulanıyor…")
             state["oa"] = lookup_open_access(
-                dois, progress=lambda d, t: bar.progress(d / t, text=f"OpenAlex: {_fmt(d)}/{_fmt(t)} DOI"))
+                dois, progress=lambda d, t, label: bar.progress(d / t, text=f"{label}: {_fmt(d)}/{_fmt(t)}"))
             st.rerun()
         return
 
@@ -494,7 +476,7 @@ def render_fulltext(data, f: dict) -> None:
         st.caption(f"Tahmini süre: yaklaşık {max(1, round(len(pending) / 60))} dk. Okuma arka planda sürer; "
                    "bulunanlar listeye parça parça eklenir, istediğiniz an durdurabilirsiniz.")
         if st.button(f"Okumayı başlat ({_fmt(len(pending))} makale)", type="primary", key="start_job"):
-            _start_job(_interleave_by_host(pending, oa), state)
+            _start_job(prioritize(pending, oa, paper_scores(papers, normalize_doi)), state)
             st.rerun()
     _job_monitor(state)
 
@@ -671,7 +653,7 @@ with tab_analyse:
         with st.spinner("Dosyalar işleniyor…"):
             contacts, stats, problems, papers = analyse(files_key, uploaded)
         data = {"key": files_key, "contacts": contacts, "stats": stats, "problems": problems, "papers": papers,
-                "total_mb": sum(f.size for f in uploaded) / 1e6, "n_files": len(uploaded)}
+                "total_mb": sum(f.size for f in uploaded) / 1e6, "n_files": len(uploaded), "files": uploaded}
 
 filters = sidebar_filters(data)
 

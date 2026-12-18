@@ -8,7 +8,8 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from fulltext import (  # noqa: E402
-    SOURCE_FULLTEXT, ST_BLOCKED, ST_CLOSED, ST_OK, Fetched, PoliteFetcher, assign_owner, emails_from_jats,
+    fetch_pmc_emails, lookup_open_access, pmc_ids_for, split_pmc_articleset,
+    SOURCE_FULLTEXT, SOURCE_PMC, ST_BLOCKED, ST_CLOSED, ST_OK, Fetched, PoliteFetcher, assign_owner, emails_from_jats,
     emails_from_text, find_doi, fulltext_contacts, match_title, normalize_doi, parse_landing_page, process_paper,
 )
 from scopus_parser import (  # noqa: E402
@@ -109,11 +110,66 @@ def test_process_paper_statuses():
     assert blocked["status"] == ST_BLOCKED and "403" in blocked["note"]
     assert blocked["link"] == "https://pub.example/a.pdf"
 
-    xml = b"<article><contrib contrib-type='author'><name><surname>Ma</surname></name><email>ma@pku.edu.cn</email></contrib></article>"
-    info_pmc = dict(info, pmcid="PMC123")
-    ok = process_paper("10.1/x", info_pmc, FakeFetcher({
-        "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC123/fullTextXML": Fetched(True, xml)}))
-    assert ok["status"] == ST_OK and ok["source"] == "Europe PMC XML" and ok["emails"] == [("ma@pku.edu.cn", "Ma")]
+    fetcher = FakeFetcher({})
+    info_pmc = dict(info, pmcid="PMC123", pmc_emails=[["ma@pku.edu.cn", "Ma"]])
+    ok = process_paper("10.1/x", info_pmc, fetcher)
+    assert ok["status"] == ST_OK and ok["source"] == SOURCE_PMC and ok["emails"] == [("ma@pku.edu.cn", "Ma")]
+    assert fetcher.calls == []                                   # PMC'den hazır geldi: siteye istek yok
+
+    # PMC'de e-posta yok: PDF denenir; NCBI'nin robots.txt ile kapalı bağlantıları hiç denenmez
+    fetcher = FakeFetcher({})
+    info_empty = {"is_oa": True, "pmcid": "PMC9", "pmc_emails": [], "landing": "",
+                  "pdf_urls": ["https://pmc.ncbi.nlm.nih.gov/articles/PMC9/pdf/x.pdf", "https://pub.example/b.pdf"]}
+    res = process_paper("10.1/y", info_empty, fetcher)
+    assert [u for u, _ in fetcher.calls] == ["https://pub.example/b.pdf"]
+    assert res["status"] == ST_OK and res["source"] == SOURCE_PMC and res["emails"] == []
+
+
+ARTICLESET = (b'<?xml version="1.0"?><!DOCTYPE pmc-articleset><pmc-articleset>'
+              b'<article article-type="research-article"><front><article-meta>'
+              b'<article-id pub-id-type="pmcid">PMC111</article-id><contrib-group><contrib contrib-type="author">'
+              b'<name><surname>Ma</surname><given-names>Li</given-names></name><email>ma@pku.edu.cn</email>'
+              b'</contrib></contrib-group></article-meta></front></article>'
+              b'<article><front><article-meta><article-id pub-id-type="pmc">222</article-id>'
+              b'<author-notes><corresp>Correspondence: k.lee@snu.ac.kr</corresp></author-notes>'
+              b'</article-meta></front></article></pmc-articleset>')
+
+
+def test_pmc_batch_lookup():
+    assert set(split_pmc_articleset(ARTICLESET)) == {"PMC111", "PMC222"}
+    urls = []
+
+    def get_bytes(url):
+        urls.append(url)
+        return ARTICLESET
+
+    emails = fetch_pmc_emails(["PMC111", "PMC222", "PMC333"], get_bytes, pause=0)
+    assert len(urls) == 1 and "id=111%2C222%2C333" in urls[0] and "tool=" in urls[0]
+    assert emails == {"PMC111": [["ma@pku.edu.cn", "Ma, Li"]], "PMC222": [["k.lee@snu.ac.kr", ""]]}
+
+    def get_json(url):
+        if "idconv" in url:
+            return {"records": [{"doi": "10.1/A", "pmcid": "PMC111"}, {"requested-id": "10.1/b", "pmcid": "PMC222"},
+                                {"requested-id": "10.1/c", "status": "error"}]}
+        work = {"doi": "https://doi.org/10.1/c", "open_access": {"is_oa": True},
+                "best_oa_location": {"pdf_url": "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC333/pdf"}}
+        return {"results": [{"doi": "https://doi.org/10.1/a", "open_access": {"is_oa": False}}, work]}
+
+    assert pmc_ids_for(["10.1/a", "10.1/b", "10.1/c"], get_json, pause=0) == {"10.1/a": "PMC111", "10.1/b": "PMC222"}
+    oa = lookup_open_access(["10.1/a", "10.1/b", "10.1/c"], get_json, pause=0, get_bytes=get_bytes)
+    assert oa["10.1/a"]["is_oa"] and oa["10.1/a"]["pmc_emails"] == [["ma@pku.edu.cn", "Ma, Li"]]  # PMC'de: açık
+    assert oa["10.1/b"]["pdf_urls"] == [] and oa["10.1/b"]["pmc_emails"]                       # yalnız PMC'de
+    assert oa["10.1/c"]["pmcid"] == "PMC333" and "pmc_emails" not in oa["10.1/c"]              # bağlantıdan bulundu
+
+
+def test_polite_fetcher_honours_crawl_delay():
+    pages = {"https://slow.example/robots.txt": b"User-agent: *\nCrawl-delay: 2\n",
+             "https://glacial.example/robots.txt": b"User-agent: *\nCrawl-delay: 120\n",
+             "https://slow.example/a.pdf": b"%PDF-1.7", "https://glacial.example/a.pdf": b"%PDF-1.7"}
+    fetcher = PoliteFetcher(min_interval=0, opener=lambda req, timeout: _Resp(pages[req.full_url]))
+    assert fetcher.get("https://slow.example/a.pdf", "pdf").ok and fetcher._delay["slow.example"] == 2
+    glacial = fetcher.get("https://glacial.example/a.pdf", "pdf")
+    assert not glacial.ok and "robots" in glacial.reason
 
 
 class _Resp(io.BytesIO):

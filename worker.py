@@ -1,0 +1,319 @@
+"""Sunucu işçisi: kuyruktaki işleri sırayla işler ve sonucu e-postayla gönderir.
+
+    PARTNER_JOBS_DIR=~/partner-bul/jobs python worker.py          # sürekli çalışır (bekçi başlatır)
+    PARTNER_JOBS_DIR=...                python worker.py --once   # sıradakileri bitirip çıkar
+
+Aynı anda tek işçi çalışır (kilit dosyası). Tam metin sonuçları dakikada bir diske yazılır; süreç
+yeniden başlarsa iş kaldığı yerden sürer. Bir iş 3 kez yarıda kalırsa (ör. bellek) başarısız sayılır.
+İş bitince (başarılı ya da değil) yüklenen CSV'ler ve sonuçlar silinir: içlerinde kişisel veri var.
+Günlüğe e-posta adresi yazılmaz; yalnız iş kimliği ve sayılar.
+"""
+import argparse
+import logging
+import os
+import shutil
+import signal
+import sys
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from email.parser import BytesParser
+from email.policy import default as default_policy
+from pathlib import Path
+
+import pandas as pd
+
+from fulltext import (
+    RETRYABLE, SOURCE_SCOPUS, ST_BLOCKED, ST_OK, PoliteFetcher, fulltext_contacts, lookup_open_access,
+    normalize_doi, process_paper, reason_kind,
+)
+from jobs import ACTIVE, jobs_dir, list_jobs, read_json, update_meta, write_json
+from mailer import MailNotConfigured, MAX_ATTACHMENT, build_message, send
+from report import MODE_NO_TR, MODE_SELECT, build_people, paper_scores, prioritize, to_excel
+from scopus_parser import combine_exports, extract_contacts, read_scopus_csv
+
+log = logging.getLogger("partner-bul")
+
+WORKERS = 8               # siteler arasında paralel; aynı siteye tek istek (PoliteFetcher)
+CHECKPOINT_SECONDS = 60
+MAX_ATTEMPTS = 3
+POLL_SECONDS = 10
+
+
+def _fmt(n) -> str:
+    return f"{int(n):,}".replace(",", ".")
+
+
+def _read_inputs(job_dir: Path) -> tuple[pd.DataFrame, int, list[str]]:
+    frames, problems = [], []
+    meta = read_json(job_dir / "meta.json", {})
+    names = meta.get("files", [])
+    for i, path in enumerate(sorted((job_dir / "input").glob("*.csv"))):
+        name = names[i] if i < len(names) else path.name
+        try:
+            df = read_scopus_csv(path)
+        except ValueError as exc:
+            problems.append(f"{name}: okunamadı ({exc})")
+            continue
+        if "Correspondence Address" not in df.columns:
+            problems.append(f"{name}: 'Correspondence Address' sütunu yok")
+            continue
+        frames.append(df)
+    papers, dropped = combine_exports(frames)
+    return papers, dropped, problems
+
+
+def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_open_access,
+                   progress=lambda text: None) -> tuple[dict, dict]:
+    """Açık erişim sorgusu + tam metin okuma; ara sonuçlar diske yazılır, yeniden başlayınca sürer."""
+    dois = list(dict.fromkeys(d for d in papers["DOI"].map(normalize_doi) if d)) if "DOI" in papers.columns else []
+    oa = read_json(job_dir / "oa.json")
+    if oa is None:
+        progress(f"Açık erişim sorgusu ({_fmt(len(dois))} DOI)")
+        oa = lookup(dois)
+        write_json(job_dir / "oa.json", oa)
+    results = read_json(job_dir / "results.json", {})
+
+    def run(todo: list[str], label: str) -> None:
+        if not todo:
+            return
+        last = time.monotonic()
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            futures = [pool.submit(process_paper, d, oa.get(d), fetcher) for d in todo]
+            for done, fut in enumerate(as_completed(futures), 1):
+                res = fut.result()
+                results[res["doi"]] = res
+                if time.monotonic() - last > CHECKPOINT_SECONDS or done == len(futures):
+                    write_json(job_dir / "results.json", results)
+                    progress(f"{label}: {_fmt(done)}/{_fmt(len(futures))}")
+                    last = time.monotonic()
+
+    pending = [d for d in dois if d in oa and oa[d]["is_oa"] and d not in results]
+    run(prioritize(pending, oa, paper_scores(papers, normalize_doi)), "Tam metin")
+    retry = [d for d, r in results.items() if r["status"] == ST_BLOCKED and reason_kind(r["note"]) in RETRYABLE
+             and not r.get("retried")]
+    for d in retry:  # geçici hatalar bir kez daha denenir
+        results.pop(d)
+    run(retry, "Yeniden deneme")
+    for d in retry:
+        results[d]["retried"] = True
+    write_json(job_dir / "results.json", results)
+    return oa, results
+
+
+def blocked_table(papers: pd.DataFrame, results: dict) -> pd.DataFrame:
+    blank = pd.Series("", index=papers.index)
+    info = {normalize_doi(d): (t, y) for d, t, y in zip(
+        papers.get("DOI", blank), papers.get("Title", blank).fillna(""), papers.get("Year", blank).fillna(""))}
+    rows = [{"Neden": reason_kind(r["note"]), "Bağlantı": r["link"], "Yıl": info.get(r["doi"], ("", ""))[1],
+             "Makale": info.get(r["doi"], ("", ""))[0], "DOI": r["doi"], "Ayrıntı": r["note"]}
+            for r in results.values() if r["status"] == ST_BLOCKED]
+    return pd.DataFrame(rows, columns=["Neden", "Bağlantı", "Yıl", "Makale", "DOI", "Ayrıntı"])
+
+
+def _filters_text(f: dict) -> str:
+    if f["mode"] == MODE_SELECT:
+        where = "seçilen ülkeler: " + ", ".join(f["selected"])
+    elif f["mode"] == MODE_NO_TR:
+        where = "tüm dünya (Türkiye hariç)"
+    else:
+        where = "tüm dünya"
+    extra = [] if f["keep_corr_only"] else ["yazar listesinde eşleşmeyenler hariç"]
+    extra.append("her e-posta tek satır" if f["one_row"] else "her makale-e-posta çifti ayrı satır")
+    return where + "; " + ", ".join(extra)
+
+
+def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access) -> tuple[bytes, str, str]:
+    """İşi yapar. Dönüş: (Excel, e-posta konusu, e-posta metni)."""
+    started = time.monotonic()
+    meta = read_json(job_dir / "meta.json")
+    f = dict(meta["filters"], selected=set(meta["filters"]["selected"]))
+    progress = lambda text: update_meta(job_dir, progress=text)  # noqa: E731
+
+    progress("CSV dosyaları okunuyor")
+    papers, dropped, problems = _read_inputs(job_dir)
+    contacts = extract_contacts(papers)
+    lines = [f"Yüklenen dosya: {len(meta['files'])}", f"Makale: {_fmt(len(papers))}"
+             + (f" (dosyalar arası tekrar eden {_fmt(dropped)} makale bir kez sayıldı)" if dropped else ""),
+             f"Scopus yazışma adreslerinden farklı e-posta: {_fmt(contacts['E-posta'].str.lower().nunique())}"]
+
+    blocked = None
+    combined = contacts
+    if meta["fulltext"] and len(papers):
+        oa, results = read_fulltexts(job_dir, papers, fetcher or PoliteFetcher(min_interval=1.0), lookup, progress)
+        progress("Liste hazırlanıyor")
+        extra = fulltext_contacts(papers, results, contacts)
+        combined = pd.concat([contacts.assign(Kaynak=SOURCE_SCOPUS), extra], ignore_index=True)
+        blocked = blocked_table(papers, results)
+        n_oa = sum(1 for v in oa.values() if v["is_oa"])
+        n_ok = sum(1 for r in results.values() if r["status"] == ST_OK)
+        lines += [f"Açık erişimli makale: {_fmt(n_oa)}; tam metni okunan: {_fmt(n_ok)}; "
+                  f"otomatik okunamayan: {_fmt(len(blocked))}",
+                  f"Tam metinden gelen yeni e-posta: {_fmt(extra['E-posta'].str.lower().nunique())}"]
+
+    progress("Excel hazırlanıyor")
+    people = build_people(combined, f)
+    data = to_excel(people, blocked)
+    note = ""
+    if len(data) > MAX_ATTACHMENT and blocked is not None and len(blocked):
+        data, note = to_excel(people), "Ek çok büyük olduğu için 'Okunamayan Makaleler' sayfası çıkarıldı."
+    if len(data) > MAX_ATTACHMENT and "Makaleler" in people.columns:
+        data, note = to_excel(people.drop(columns=["Makaleler"])), \
+            "Ek çok büyük olduğu için 'Makaleler' sütunu ve 'Okunamayan Makaleler' sayfası çıkarıldı."
+    lines.append(f"Listelenen kişi: {_fmt(len(people))} ({_filters_text(f)})")
+
+    minutes = max(1, round((time.monotonic() - started) / 60))
+    body = ["Merhaba,", "",
+            f"Uluslararası Partner Bulucu'ya {meta['created'][:16].replace('T', ' ')} (UTC) tarihinde "
+            f"gönderdiğiniz analiz tamamlandı ({minutes} dk). Sonuç ekteki Excel dosyasındadır.", "",
+            *[f"- {x}" for x in lines]]
+    if problems:
+        body += ["", "Okunamayan dosyalar:", *[f"- {p}" for p in problems]]
+    if blocked is not None and len(blocked):
+        body += ["", "'Okunamayan Makaleler' sayfasındaki açık erişimli makaleler yayıncının bot koruması ya da "
+                     "erişim kısıtı nedeniyle otomatik okunamadı. Bunları bağlantılarından açıp sitenin "
+                     "3. sekmesine PDF olarak yükleyerek tamamlayabilirsiniz."]
+    if note:
+        body += ["", note]
+    body += ["", "Listedeki adresler kişisel veridir: tek tek iletişim için kullanın, toplu e-posta "
+                 "göndermeyin ve listeyi paylaşmayın. Yüklediğiniz dosyalar ve sonuç sunucudan silinmiştir.", "",
+             "Bu ileti otomatik gönderilmiştir; yanıtlamayın."]
+    subject = f"Uluslararası Partner Bulucu: sonuç hazır ({_fmt(len(people))} kişi)"
+    return data, subject, "\n".join(body)
+
+
+def _failure_mail(meta: dict, reason: str):
+    body = ("Merhaba,\n\nUluslararası Partner Bulucu'ya gönderdiğiniz analiz tamamlanamadı.\n\n"
+            f"Neden: {reason}\n\nDosyalarınız sunucudan silindi. Daha küçük parçalarla (ör. daha az dosya) "
+            "yeniden deneyebilirsiniz. Sorun sürerse site yöneticisine bu iletideki iş kimliğini iletin: "
+            f"{meta['id']}\n\nBu ileti otomatik gönderilmiştir; yanıtlamayın.")
+    return build_message(meta["email"], "Uluslararası Partner Bulucu: analiz tamamlanamadı", body)
+
+
+_current_job: Path | None = None
+
+
+def _on_sigterm(signum, frame):  # noqa: ARG001
+    """Elle durdurma (güncelleme vb.) yarıda kalma sayılmaz; iş yeniden başlayınca kaldığı yerden sürer."""
+    if _current_job is not None and (_current_job / "meta.json").exists():
+        meta = read_json(_current_job / "meta.json", {})
+        update_meta(_current_job, attempts=max(0, meta.get("attempts", 1) - 1), progress="Yeniden başlatılacak")
+    log.info("işçi durduruldu")
+    os._exit(0)
+
+
+def process(job_dir: Path, fetcher=None, lookup=lookup_open_access, sender=send) -> str:
+    """Bir işi baştan sona yürütür; klasörü siler. Dönüş: 'done' ya da 'failed'."""
+    global _current_job
+    _current_job = job_dir
+    meta = read_json(job_dir / "meta.json")
+    attempts = meta.get("attempts", 0) + 1
+    meta = update_meta(job_dir, status="running", attempts=attempts,
+                       started=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    try:
+        if attempts > MAX_ATTEMPTS:
+            raise RuntimeError("iş birkaç kez yarıda kaldı (büyük olasılıkla bellek yetmedi)")
+        data, subject, body = run_job(job_dir, fetcher, lookup)
+        name = f"uluslararasi_partnerler_{meta['created'][:10]}.xlsx"
+        msg = build_message(meta["email"], subject, body, (name, data))
+        outcome = "done" if deliver(job_dir.parent, meta["id"], msg, sender) else "held"
+        log.info("iş %s tamamlandı (%d KB), posta %s", meta["id"], len(data) // 1024,
+                 "gönderildi" if outcome == "done" else "giden kutusunda bekliyor")
+    except Exception as exc:  # noqa: BLE001 - her hata kullanıcıya bildirilir
+        log.error("iş %s başarısız: %s\n%s", meta["id"], exc, traceback.format_exc())
+        reason = str(exc) if isinstance(exc, RuntimeError) else f"beklenmeyen hata ({type(exc).__name__})"
+        deliver(job_dir.parent, meta["id"] + "-hata", _failure_mail(meta, reason), sender)
+        outcome = "failed"
+    shutil.rmtree(job_dir, ignore_errors=True)
+    _current_job = None
+    return outcome
+
+
+OUTBOX = ".giden"
+OUTBOX_RETRY_SECONDS = 300
+OUTBOX_MAX_AGE = 7 * 86400
+_last_outbox_try = 0.0
+
+
+def deliver(root: Path, name: str, msg, sender=send) -> bool:
+    """Postayı gönderir; olmazsa giden kutusuna yazar ki sonuç kaybolmasın. Gönderildiyse True."""
+    try:
+        sender(msg)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        box = root / OUTBOX
+        box.mkdir(mode=0o700, exist_ok=True)
+        path = box / f"{name}.eml"
+        path.write_bytes(msg.as_bytes())
+        os.chmod(path, 0o600)
+        why = "SMTP hesabı tanımlı değil" if isinstance(exc, MailNotConfigured) else f"{type(exc).__name__}: {exc}"
+        log.warning("posta %s gönderilemedi (%s); giden kutusunda bekliyor", name, why)
+        return False
+
+
+def flush_outbox(root: Path, sender=send, force: bool = False) -> int:
+    """Bekleyen postaları yeniden dener (5 dakikada bir). 7 günü aşanı siler. Gönderilen sayısını döndürür."""
+    global _last_outbox_try
+    box = root / OUTBOX
+    if not box.is_dir() or (not force and time.time() - _last_outbox_try < OUTBOX_RETRY_SECONDS):
+        return 0
+    _last_outbox_try = time.time()
+    sent = 0
+    for path in sorted(box.glob("*.eml")):
+        if time.time() - path.stat().st_mtime > OUTBOX_MAX_AGE:
+            path.unlink()
+            log.error("posta %s 7 gündür gönderilemedi; silindi", path.stem)
+            continue
+        msg = BytesParser(policy=default_policy).parsebytes(path.read_bytes())
+        try:
+            sender(msg)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("posta %s hâlâ gönderilemiyor: %s", path.stem, type(exc).__name__)
+            break  # sunucu yoksa ötekileri de deneme
+        path.unlink()
+        sent += 1
+        log.info("bekleyen posta %s gönderildi", path.stem)
+    return sent
+
+
+def _clean_staging(root: Path, max_age: float = 86400) -> None:
+    for d in root.glob(".yeni-*"):
+        if time.time() - d.stat().st_mtime > max_age:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true", help="sıradaki işleri bitirince çık")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", stream=sys.stdout)
+    root = jobs_dir()
+    if root is None:
+        print("PARTNER_JOBS_DIR tanımlı değil", file=sys.stderr)
+        return 2
+    root.mkdir(parents=True, exist_ok=True)
+
+    import fcntl  # yalnız Linux sunucuda; testler process()'i doğrudan çağırır
+    lock = open(root / ".worker.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0  # başka işçi çalışıyor
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    log.info("işçi başladı")
+    while True:
+        _clean_staging(root)
+        flush_outbox(root)
+        active = [m for m in list_jobs(root) if m["status"] in ACTIVE]
+        if not active:
+            if args.once:
+                return 0
+            time.sleep(POLL_SECONDS)
+            continue
+        job = sorted(active, key=lambda m: (m["status"] != "running", m["created"]))[0]  # yarım kalan önce
+        process(root / job["id"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
