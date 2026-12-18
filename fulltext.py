@@ -1,0 +1,550 @@
+"""Açık erişimli makalelerin tam metninden yazar e-postaları (3. sekme).
+
+Streamlit'e bağımlı değildir. Akış:
+  1. lookup_open_access  OpenAlex'ten DOI başına açık erişim durumu, lisans ve tam metin bağlantıları
+  2. process_paper       yalnız açık erişimli makale için tam metni kibarca alır:
+                         Europe PMC JATS XML -> PDF -> (PDF bağlantısı yoksa) dergi sayfası
+                         Engellenirse (403, robots.txt, bot doğrulama sayfası) aşmaya çalışmaz;
+                         makale "tarayıcıda açın" olarak işaretlenir ve kullanıcı PDF'i kendisi yükler.
+  3. emails_from_*       metinden e-postalar ve varsa kime ait oldukları
+  4. fulltext_contacts   Scopus'ta zaten olmayan e-postaları yazarlara bağlayıp satırlara çevirir
+
+Abonelikli (kapalı) makaleler hiç indirilmez: kurum lisansları toplu indirmeyi yasaklar.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import urllib.robotparser
+from dataclasses import dataclass
+
+import pandas as pd
+from bs4 import BeautifulSoup
+
+from scopus_parser import (
+    EMAIL_RE,
+    MATCH_TEXT_AUTHOR,
+    MATCH_TEXT_ONLY,
+    _clean,
+    _compact,
+    _first_initial,
+    _fold,
+    _tokens,
+    _year,
+    canonical_country,
+    country_from_email,
+    match_author,
+    parse_authors,
+)
+
+USER_AGENT = ("UluslararasiPartnerBulucu/1.0 (+https://scopus-twinning.streamlit.app; "
+              "academic use, open-access full text only)")
+OPENALEX = "https://api.openalex.org/works"
+EUROPE_PMC_XML = "https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
+
+SOURCE_SCOPUS = "Scopus yazışma adresi"
+SOURCE_FULLTEXT = "Makale tam metni"
+SOURCE_UPLOAD = "Yüklenen PDF"
+
+ST_OK = "Okundu"
+ST_BLOCKED = "Tarayıcıda açın"
+ST_CLOSED = "Kapalı erişim"
+ST_UNKNOWN = "OpenAlex'te yok"
+ST_NO_DOI = "DOI yok"
+
+# Yayıncı/dergi personeli adresleri: yazar değildir.
+_IGNORED_DOMAINS = (
+    "elsevier.com", "springer.com", "springernature.com", "mdpi.com", "wiley.com", "frontiersin.org",
+    "tandf.co.uk", "informa.com", "plos.org", "biomedcentral.com", "oup.com", "degruyter.com",
+    "emerald.com", "sagepub.com", "iop.org", "copernicus.org", "hindawi.com", "cambridge.org",
+    "example.com", "example.org", "crossref.org", "orcid.org", "europepmc.org", "ncbi.nlm.nih.gov",
+)
+_IGNORED_LOCAL = ("permissions", "journals", "editorial", "editor", "support", "info", "noreply",
+                  "no-reply", "reprints", "submissions", "office", "contact", "help")
+
+_GROUP_RE = re.compile(r"\{([^{}@]{2,300})\}\s*@\s*([A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,})")
+_HINT_RE = re.compile(r"(" + EMAIL_RE.pattern + r")\s*\(([^()@\d]{2,80})\)")
+DOI_RE = re.compile(r"\b10\.\d{4,9}/[^\s\"'<>]+", re.I)
+
+
+# --------------------------------------------------------------------------- #
+# Yardımcılar
+# --------------------------------------------------------------------------- #
+
+def normalize_doi(doi) -> str:
+    doi = _clean(doi).lower()
+    doi = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:\s*)", "", doi)
+    return doi.rstrip(".,;)")
+
+
+def _is_author_email(email: str) -> bool:
+    local, _, domain = email.lower().partition("@")
+    if any(domain == d or domain.endswith("." + d) for d in _IGNORED_DOMAINS):
+        return False
+    return not any(local == w or local.startswith(w + ".") for w in _IGNORED_LOCAL)
+
+
+def _norm_email(email: str) -> str:
+    return email.strip().strip(".,;:()[]<>").lower()
+
+
+# --------------------------------------------------------------------------- #
+# 1) OpenAlex: açık erişim durumu
+# --------------------------------------------------------------------------- #
+
+def _get_json(url: str, timeout: int = 60) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _oa_info(work: dict) -> dict:
+    oa = work.get("open_access") or {}
+    best = work.get("best_oa_location") or {}
+    locations = [best] + list(work.get("locations") or [])
+    pdfs = list(dict.fromkeys(l["pdf_url"] for l in locations if l and l.get("pdf_url")))
+    landing = best.get("landing_page_url") or ((work.get("primary_location") or {}).get("landing_page_url"))
+    pmcid = ((work.get("ids") or {}).get("pmcid") or "").rstrip("/").rsplit("/", 1)[-1]
+    return {
+        "is_oa": bool(oa.get("is_oa")),
+        "oa_status": oa.get("oa_status") or "",
+        "license": best.get("license") or "",
+        "pdf_urls": pdfs,
+        "landing": landing or "",
+        "pmcid": pmcid if pmcid.upper().startswith("PMC") else "",
+    }
+
+
+def lookup_open_access(dois, get_json=_get_json, batch: int = 50, pause: float = 0.15,
+                       progress=None) -> dict[str, dict]:
+    """DOI listesi için OpenAlex bilgisi. Bulunamayan DOI sözlükte yer almaz."""
+    clean = sorted({d for d in (normalize_doi(x) for x in dois) if d and "," not in d and "|" not in d})
+    out: dict[str, dict] = {}
+    for i in range(0, len(clean), batch):
+        part = clean[i:i + batch]
+        q = {"filter": "doi:" + "|".join(part), "per-page": str(batch),
+             "select": "doi,ids,open_access,best_oa_location,locations,primary_location"}
+        try:
+            data = get_json(f"{OPENALEX}?{urllib.parse.urlencode(q)}")
+        except Exception:  # noqa: BLE001 - bir parti başarısızsa diğerleri sürer
+            data = {"results": []}
+        for work in data.get("results", []):
+            doi = normalize_doi(work.get("doi"))
+            if doi:
+                out[doi] = _oa_info(work)
+        if progress:
+            progress(min(i + batch, len(clean)), len(clean))
+        if pause:
+            time.sleep(pause)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# 2) Kibar indirici
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class Fetched:
+    ok: bool
+    data: bytes = b""
+    reason: str = ""
+
+
+class PoliteFetcher:
+    """Aynı siteye aynı anda tek istek, istekler arasında en az `min_interval` saniye.
+
+    robots.txt'ye uyar; 403/429, bot doğrulama sayfası ya da beklenmeyen içerik "engellendi" sayılır
+    ve yeniden denenmez.
+    """
+
+    def __init__(self, min_interval: float = 1.0, timeout: int = 20, max_bytes: int = 30_000_000,
+                 opener=None, check_robots: bool = True, total_timeout: float = 45):
+        self.min_interval = min_interval
+        self.timeout = timeout
+        self.total_timeout = total_timeout
+        self.max_bytes = max_bytes
+        self._open = opener or urllib.request.urlopen
+        self.check_robots = check_robots
+        self._locks: dict[str, threading.Lock] = {}
+        self._last: dict[str, float] = {}
+        self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
+        self._guard = threading.Lock()
+
+    def _lock_for(self, host: str) -> threading.Lock:
+        with self._guard:
+            return self._locks.setdefault(host, threading.Lock())
+
+    def _raw(self, url: str, accept: str) -> tuple[int, bytes]:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": accept})
+        deadline = time.monotonic() + self.total_timeout
+        try:
+            with self._open(req, timeout=self.timeout) as r:
+                chunks, size = [], 0
+                while size <= self.max_bytes:
+                    chunk = r.read(256_000)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    size += len(chunk)
+                    if time.monotonic() > deadline:  # çok yavaş akan sunucu
+                        raise TimeoutError("toplam süre aşıldı")
+                return getattr(r, "status", 200), b"".join(chunks)
+        except urllib.error.HTTPError as e:
+            return e.code, b""
+
+    def _wait(self, host: str) -> None:
+        delay = self.min_interval - (time.monotonic() - self._last.get(host, -1e9))
+        if delay > 0:
+            time.sleep(delay)
+        self._last[host] = time.monotonic()
+
+    def _allowed(self, url: str, host: str) -> bool:
+        if not self.check_robots:
+            return True
+        if host not in self._robots:
+            parts = urllib.parse.urlsplit(url)
+            rp = None
+            try:
+                self._wait(host)
+                status, body = self._raw(f"{parts.scheme}://{host}/robots.txt", "text/plain")
+                if status == 200 and body:
+                    rp = urllib.robotparser.RobotFileParser()
+                    rp.parse(body.decode("utf-8", "replace").splitlines())
+            except Exception:  # noqa: BLE001 - robots.txt okunamazsa kısıt yok sayılır
+                rp = None
+            self._robots[host] = rp
+        rp = self._robots[host]
+        return rp is None or rp.can_fetch(USER_AGENT, url)
+
+    def get(self, url: str, kind: str) -> Fetched:
+        """kind: 'pdf', 'xml' ya da 'html'."""
+        host = urllib.parse.urlsplit(url).netloc.lower()
+        if not host:
+            return Fetched(False, reason="geçersiz bağlantı")
+        accept = {"pdf": "application/pdf", "xml": "application/xml", "html": "text/html"}[kind]
+        with self._lock_for(host):
+            try:
+                if not self._allowed(url, host):
+                    return Fetched(False, reason="robots.txt izin vermiyor")
+                self._wait(host)
+                status, data = self._raw(url, accept)
+            except TimeoutError:
+                return Fetched(False, reason="zaman aşımı")
+            except Exception as exc:  # noqa: BLE001
+                return Fetched(False, reason=f"bağlantı hatası ({type(exc).__name__})")
+        if status != 200:
+            return Fetched(False, reason=f"HTTP {status}")
+        if len(data) > self.max_bytes:
+            return Fetched(False, reason="dosya çok büyük")
+        head = data[:4000].lstrip()
+        if kind == "pdf" and not data.startswith(b"%PDF"):
+            return Fetched(False, reason="PDF yerine sayfa döndü (bot doğrulaması olabilir)")
+        if kind == "xml" and b"<article" not in head and b"<!DOCTYPE article" not in head:
+            return Fetched(False, reason="beklenen XML değil")
+        if kind == "html" and b"citation_" not in data[:300_000]:
+            return Fetched(False, reason="makale sayfası değil (bot doğrulaması olabilir)")
+        return Fetched(True, data)
+
+
+# --------------------------------------------------------------------------- #
+# 3) E-posta ayıklama
+# --------------------------------------------------------------------------- #
+
+def _prepare_text(text: str) -> str:
+    text = text.replace("­", "").replace("ﬁ", "fi").replace("ﬂ", "fl").replace("‐", "-")
+    text = re.sub(r"\s*@\s*", "@", text)          # "ali @ x.edu", satır sonunda bölünen adresler
+    text = re.sub(r"(?<=@[\w.-])\s*\n\s*(?=[\w-]+\.)", "", text)
+    return text
+
+
+def emails_from_text(text: str) -> list[tuple[str, str]]:
+    """Düz metinden (e-posta, ad ipucu) çiftleri. İpucu: "a@x.org (A. Smith)" biçimindeki ad."""
+    text = _prepare_text(text)
+    found: dict[str, str] = {}
+    for m in _HINT_RE.finditer(text):
+        found.setdefault(_norm_email(m.group(1)), m.group(2).strip())
+    for m in _GROUP_RE.finditer(text):  # {ali,veli}@x.edu
+        for local in re.split(r"[,;|\s]+", m.group(1)):
+            local = local.strip()
+            if local and re.fullmatch(r"[A-Za-z0-9._%+'-]+", local):
+                found.setdefault(f"{local}@{m.group(2)}".lower(), "")
+    for m in EMAIL_RE.finditer(text):
+        found.setdefault(_norm_email(m.group(0)), "")
+    return [(e, h) for e, h in found.items() if _is_author_email(e)]
+
+
+_PDFIUM_LOCK = threading.Lock()  # PDFium iş parçacığı güvenli değil: aynı anda tek belge okunur
+
+
+def pdf_text(data: bytes, pages=(0, 1, -2, -1)) -> str:
+    """PDF'in ilk ve son sayfalarının metni (e-postalar hemen hep buralarda)."""
+    with _PDFIUM_LOCK:
+        return _pdf_text(data, pages)
+
+
+def _pdf_text(data: bytes, pages) -> str:
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(data)
+    try:
+        n = len(pdf)
+        chosen = sorted({p % n for p in pages if -n <= p < n})
+        out = []
+        for i in chosen:
+            page = pdf[i]
+            textpage = page.get_textpage()
+            out.append(textpage.get_text_range())
+            textpage.close()
+            page.close()
+        return "\n".join(out)
+    finally:
+        pdf.close()
+
+
+def emails_from_jats(xml: bytes | str) -> list[tuple[str, str]]:
+    """JATS (Europe PMC / yayıncı XML) içinden (e-posta, ad) çiftleri; ad, yazar etiketinden gelir."""
+    soup = BeautifulSoup(xml, "html.parser")
+    corresp = {}
+    for c in soup.find_all("corresp"):
+        mails = [_norm_email(m.group(0)) for m in EMAIL_RE.finditer(c.get_text(" "))]
+        if c.get("id"):
+            corresp[c["id"]] = mails
+    found: dict[str, str] = {}
+    for contrib in soup.find_all("contrib"):
+        if contrib.get("contrib-type", "author") != "author":
+            continue
+        sur = contrib.find("surname")
+        given = contrib.find("given-names")
+        name = ", ".join(t.get_text(" ", strip=True) for t in (sur, given) if t)
+        mails = [_norm_email(m.group(0)) for e in contrib.find_all("email") for m in EMAIL_RE.finditer(e.get_text())]
+        for x in contrib.find_all("xref", attrs={"ref-type": "corresp"}):
+            linked = corresp.get(x.get("rid", ""), [])
+            if len(linked) == 1:
+                mails.append(linked[0])
+        for mail in mails:
+            if name:
+                found[mail] = name
+    for e, h in emails_from_text(soup.get_text(" ")):
+        found.setdefault(e, h)
+    return [(e, h) for e, h in found.items() if _is_author_email(e)]
+
+
+def parse_landing_page(html: bytes | str) -> tuple[list[tuple[str, str]], str]:
+    """Dergi sayfasındaki Google Scholar etiketleri: citation_author + citation_author_email; PDF bağlantısı."""
+    soup = BeautifulSoup(html, "html.parser")
+    found: dict[str, str] = {}
+    current = ""
+    pdf_url = ""
+    for meta in soup.find_all("meta"):
+        name = (meta.get("name") or "").lower()
+        content = (meta.get("content") or "").strip()
+        if name == "citation_author":
+            current = content
+        elif name == "citation_author_email" and EMAIL_RE.fullmatch(content.strip(".")):
+            found.setdefault(_norm_email(content), current)
+        elif name == "citation_pdf_url" and not pdf_url:
+            pdf_url = content
+    for a in soup.select('a[href^="mailto:"]'):
+        mail = _norm_email(urllib.parse.unquote(a["href"][7:].split("?")[0]))
+        if EMAIL_RE.fullmatch(mail):
+            found.setdefault(mail, "")
+    return [(e, h) for e, h in found.items() if _is_author_email(e)], pdf_url
+
+
+def find_doi(text: str) -> str:
+    for m in DOI_RE.finditer(text):
+        return normalize_doi(m.group(0))
+    return ""
+
+
+# --------------------------------------------------------------------------- #
+# 4) E-postayı yazara bağlama
+# --------------------------------------------------------------------------- #
+
+def assign_owner(email: str, authors: list[dict], hint: str = "") -> int | None:
+    """E-postanın kime ait olduğunu bulur; emin değilse None.
+
+    Önce metindeki ad ipucu (ör. "a@x.org (A. Smith)", JATS yazar etiketi), sonra e-postanın
+    kullanıcı adı: soyadının (ya da bileşik soyadının bir parçasının) veya adın geçmesi.
+    """
+    if hint:
+        if "," in hint:  # "Soyadı, Ad"
+            sur, given = (p.strip() for p in hint.split(",", 1))
+            hint = f"{given} {sur}"
+        idx, _ = match_author(hint, authors)
+        if idx is not None:
+            return idx
+    local = re.sub(r"[^a-z]", "", _fold(email.split("@", 1)[0]))
+    if len(local) < 3:
+        return None
+    scores = []
+    for i, a in enumerate(authors):
+        score = 0
+        sur_tokens = [t for t in _tokens(a["surname"]) if len(t) >= 3]
+        full_sur = _compact(a["surname"])
+        if len(full_sur) >= 3 and full_sur in local:
+            score = 3
+        elif any(t in local for t in sur_tokens if len(t) >= 4):
+            score = 2
+        given = [t for t in _tokens(a["given"]) if len(t) >= 3]
+        if given and given[0] in local:
+            score = max(score, 1) + (1 if score else 0)
+        if score == 0 and sur_tokens:  # "jsmith", "smithj": baş harf + kısa soyadı
+            first = _first_initial(a["initials"]) or _first_initial(a["given"])
+            s = sur_tokens[0]
+            if first and (local.startswith(first + s) or local.startswith(s + first)):
+                score = 2
+        scores.append(score)
+    best = max(scores, default=0)
+    if best and scores.count(best) == 1:
+        return scores.index(best)
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Makale başına işlem
+# --------------------------------------------------------------------------- #
+
+RETRYABLE = ("PDF okunamadı", "bağlantı hatası", "zaman aşımı", "sunucu hatası", "hız sınırı (429)")
+
+
+def reason_kind(note: str) -> str:
+    """Engellenme ayrıntısını kısa bir nedene indirger (arayüzdeki özet için)."""
+    note = note or ""
+    for needle, label in (("robots", "robots.txt izin vermiyor"), ("bot", "bot doğrulaması"),
+                          ("HTTP 403", "erişim reddedildi (403)"), ("HTTP 429", "hız sınırı (429)"),
+                          ("zaman aşımı", "zaman aşımı"), ("bağlantı hatası", "bağlantı hatası"),
+                          ("HTTP 404", "bulunamadı (404)"), ("HTTP 5", "sunucu hatası"),
+                          ("bağlantısı yok", "tam metin bağlantısı yok"), ("okunamadı", "PDF okunamadı")):
+        if needle in note:
+            return label
+    return "diğer"
+
+
+def browser_link(doi: str, info: dict | None) -> str:
+    if info and info.get("pdf_urls"):
+        return info["pdf_urls"][0]
+    return f"https://doi.org/{doi}" if doi else ""
+
+
+def process_paper(doi: str, info: dict | None, fetcher) -> dict:
+    """Bir makalenin tam metnini dener. Dönüş: status, source, emails [(e-posta, ipucu)], note, link."""
+    result = {"doi": doi, "status": "", "source": "", "emails": [], "note": "", "link": browser_link(doi, info)}
+    if not doi:
+        result["status"] = ST_NO_DOI
+        return result
+    if info is None:
+        result["status"] = ST_UNKNOWN
+        return result
+    if not info["is_oa"]:
+        result["status"] = ST_CLOSED
+        return result
+
+    notes = []
+    if info.get("pmcid"):
+        got = fetcher.get(EUROPE_PMC_XML.format(pmcid=info["pmcid"]), "xml")
+        if got.ok:
+            result.update(status=ST_OK, source="Europe PMC XML", emails=emails_from_jats(got.data))
+            return result
+        notes.append(f"XML: {got.reason}")
+
+    pdf_urls = list(info.get("pdf_urls") or [])[:2]
+    if not pdf_urls and info.get("landing"):
+        page = fetcher.get(info["landing"], "html")
+        if page.ok:
+            emails, pdf_url = parse_landing_page(page.data)
+            if emails:
+                result.update(status=ST_OK, source="Dergi sayfası", emails=emails)
+                return result
+            if pdf_url:
+                pdf_urls.append(urllib.parse.urljoin(info["landing"], pdf_url))
+        else:
+            notes.append(f"sayfa: {page.reason}")
+
+    for url in pdf_urls:
+        got = fetcher.get(url, "pdf")
+        if got.ok:
+            try:
+                emails = emails_from_text(pdf_text(got.data))
+            except Exception as exc:  # noqa: BLE001 - bozuk PDF
+                notes.append(f"PDF okunamadı ({type(exc).__name__}: {str(exc)[:80]})")
+                continue
+            result.update(status=ST_OK, source="PDF", emails=emails)
+            return result
+        notes.append(f"PDF: {got.reason}")
+
+    result["status"] = ST_BLOCKED
+    result["note"] = "; ".join(notes) or "tam metin bağlantısı yok"
+    return result
+
+
+def read_uploaded_pdf(data: bytes) -> tuple[str, list[tuple[str, str]], str]:
+    """Kullanıcının yüklediği PDF: (DOI, e-postalar, ilk sayfa metni)."""
+    text = pdf_text(data)
+    first = pdf_text(data, pages=(0,))
+    return find_doi(first) or find_doi(text), emails_from_text(text), first
+
+
+def match_title(first_page: str, titles: dict[str, str]) -> str:
+    """DOI bulunamayan PDF'i başlıkla eşler: {doi: başlık} içinden ilk sayfada geçen."""
+    page = re.sub(r"[^a-z0-9]", "", _fold(first_page))
+    hits = [d for d, t in titles.items()
+            if len(key := re.sub(r"[^a-z0-9]", "", _fold(t))[:80]) >= 25 and key in page]
+    return hits[0] if len(hits) == 1 else ""
+
+
+# --------------------------------------------------------------------------- #
+# Satırlara çevirme
+# --------------------------------------------------------------------------- #
+
+def fulltext_contacts(papers: pd.DataFrame, results: dict[str, dict], known: pd.DataFrame) -> pd.DataFrame:
+    """Tam metinden gelen ve o makale için Scopus'ta olmayan e-postaları kişi satırlarına çevirir.
+
+    results: {doi: process_paper sonucu}. known: extract_contacts çıktısı (Scopus e-postaları).
+    """
+    columns = list(known.columns) + (["Kaynak"] if "Kaynak" not in known.columns else [])
+    seen = {}
+    for doi, email in zip(known["DOI"].map(normalize_doi), known["E-posta"].str.lower()):
+        seen.setdefault(doi, set()).add(email)
+    rows = papers.assign(_doi=papers["DOI"].map(normalize_doi)) if "DOI" in papers.columns else papers.iloc[0:0]
+    records = []
+    for row in rows.to_dict("records"):
+        res = results.get(row["_doi"])
+        if not res or not res["emails"]:
+            continue
+        authors = parse_authors(row)
+        for email, hint in res["emails"]:
+            if email in seen.get(row["_doi"], set()):
+                continue
+            seen.setdefault(row["_doi"], set()).add(email)
+            idx = assign_owner(email, authors, hint)
+            if idx is not None:
+                a = authors[idx]
+                given, surname = a["given"] or a["initials"], a["surname"]
+                country = canonical_country(a["country"]) or country_from_email(email) or a["country"]
+                affiliation, author_id, quality = a["affiliation"], a["author_id"], MATCH_TEXT_AUTHOR
+            else:
+                given = surname = affiliation = author_id = ""
+                country, quality = country_from_email(email), MATCH_TEXT_ONLY
+            records.append({
+                "Yazar Adı": " ".join(p for p in (given, surname) if p),
+                "Ad": given,
+                "Soyad": surname,
+                "E-posta": email,
+                "Ülke": country,
+                "Kurum": affiliation,
+                "Scopus Yazar ID": author_id,
+                "Eşleşme": quality,
+                "Makale Başlığı": _clean(row.get("Title")),
+                "Yıl": _year(row.get("Year")),
+                "DOI": _clean(row.get("DOI")),
+                "EID": _clean(row.get("EID")),
+                "Kaynak": SOURCE_UPLOAD if res.get("source") == SOURCE_UPLOAD else SOURCE_FULLTEXT,
+            })
+    return pd.DataFrame(records, columns=columns)

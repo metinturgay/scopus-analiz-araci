@@ -430,7 +430,9 @@ def _unique(items):
 MATCH_EXACT = "Kesin"
 MATCH_PROBABLE = "Olası"
 MATCH_CORR_ONLY = "Yalnız yazışma adresi"
-_MATCH_RANK = {MATCH_EXACT: 0, MATCH_PROBABLE: 1, MATCH_CORR_ONLY: 2}
+MATCH_TEXT_AUTHOR = "Tam metin: yazara bağlandı"   # 3. sekme (fulltext.py)
+MATCH_TEXT_ONLY = "Tam metin: yazar belirsiz"
+_MATCH_RANK = {MATCH_EXACT: 0, MATCH_PROBABLE: 1, MATCH_CORR_ONLY: 2, MATCH_TEXT_AUTHOR: 3, MATCH_TEXT_ONLY: 4}
 
 
 def match_author(corr_name: str, authors: list[dict]) -> tuple[int | None, str]:
@@ -585,11 +587,14 @@ def deduplicate(contacts: pd.DataFrame, max_titles: int = 5) -> pd.DataFrame:
     """
     cols = ["Yazar Adı", "Ad", "Soyad", "E-posta", "Ülke", "Kurum", "Scopus Yazar ID", "Scopus Profili",
             "Eşleşme", "Makale Sayısı", "Son Makale Yılı", "Son Makale Başlığı", "Son Makale DOI", "Makaleler"]
+    with_source = "Kaynak" in contacts.columns
+    if with_source:
+        cols.insert(cols.index("Eşleşme") + 1, "Kaynak")
     if contacts.empty:
         return pd.DataFrame(columns=cols)
     df = contacts.copy()
     df["_key"] = df["E-posta"].str.lower()
-    df["_rank"] = df["Eşleşme"].map(_MATCH_RANK).fillna(3)
+    df["_rank"] = df["Eşleşme"].map(_MATCH_RANK).fillna(len(_MATCH_RANK))
     df["_year"] = df["Yıl"].fillna(0)
     df["_paper"] = paper_key(df, title="Makale Başlığı")
     df = df.sort_values(["_key", "_rank", "_year"], ascending=[True, True, False])
@@ -601,7 +606,7 @@ def deduplicate(contacts: pd.DataFrame, max_titles: int = 5) -> pd.DataFrame:
         latest = papers.iloc[0]
         titles = [f"{t} ({int(y)})" if y else t for t, y in zip(papers["Makale Başlığı"], papers["_year"]) if t]
         author_id = best["Scopus Yazar ID"] or next((x for x in group["Scopus Yazar ID"] if x), "")
-        rows.append({
+        row = {
             "Yazar Adı": best["Yazar Adı"],
             "Ad": best["Ad"],
             "Soyad": best["Soyad"],
@@ -616,7 +621,10 @@ def deduplicate(contacts: pd.DataFrame, max_titles: int = 5) -> pd.DataFrame:
             "Son Makale Başlığı": latest["Makale Başlığı"],
             "Son Makale DOI": latest["DOI"],
             "Makaleler": "; ".join(titles[:max_titles]) + (f"; … (+{len(titles) - max_titles})" if len(titles) > max_titles else ""),
-        })
+        }
+        if with_source:
+            row["Kaynak"] = ", ".join(dict.fromkeys(group["Kaynak"]))
+        rows.append(row)
     out = pd.DataFrame(rows, columns=cols)
     return sort_people(out)
 

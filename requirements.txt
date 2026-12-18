@@ -1,3 +1,5 @@
 streamlit>=1.46
 pandas
 xlsxwriter
+beautifulsoup4
+pypdfium2

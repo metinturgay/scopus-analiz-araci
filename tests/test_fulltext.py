@@ -1,0 +1,184 @@
+"""fulltext.py testleri: uydurma veriler, ağ yok. Çalıştırma: python tests/test_fulltext.py"""
+import io
+import os
+import sys
+
+import pandas as pd
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from fulltext import (  # noqa: E402
+    SOURCE_FULLTEXT, ST_BLOCKED, ST_CLOSED, ST_OK, Fetched, PoliteFetcher, assign_owner, emails_from_jats,
+    emails_from_text, find_doi, fulltext_contacts, match_title, normalize_doi, parse_landing_page, process_paper,
+)
+from scopus_parser import (  # noqa: E402
+    MATCH_TEXT_AUTHOR, MATCH_TEXT_ONLY, deduplicate, extract_contacts, parse_authors,
+)
+
+ROW = {
+    "Authors": "García-López, F.J.; Smith, J.; Chen, W.; Ma, J.",
+    "Author full names": "García-López, Francisco Javier (1); Smith, John (2); Chen, Wei (3); Ma, Jun (4)",
+    "Authors with affiliations": ("García-López, Francisco Javier, Universidad de Almería, Almería, Spain; "
+                                  "Smith, John, University of Leeds, Leeds, United Kingdom; "
+                                  "Chen, Wei, Zhejiang University, Hangzhou, China; "
+                                  "Ma, Jun, Peking University, Beijing, China"),
+    "Correspondence Address": "J. Smith; University of Leeds, Leeds, United Kingdom; email: j.smith@leeds.ac.uk",
+    "Title": "Irrigation and food security under drought", "Year": "2024",
+    "DOI": "10.1000/ABC.123", "EID": "2-s2.0-1",
+}
+AUTHORS = parse_authors(ROW)
+
+
+def test_emails_from_text_handles_hints_groups_and_publisher_addresses():
+    text = ("E-mail addresses: fjgarcia@ual.es (F.J. García-López), wchen@zju.edu.cn (W. Chen).\n"
+            "{ma.jun, other}@pku.edu.cn\nPermissions: permissions@elsevier.com  editor@journal.org\n"
+            "j.smith @ leeds.ac.uk")
+    found = dict(emails_from_text(text))
+    assert found["fjgarcia@ual.es"] == "F.J. García-López"
+    assert found["wchen@zju.edu.cn"] == "W. Chen"
+    assert "ma.jun@pku.edu.cn" in found and "other@pku.edu.cn" in found
+    assert "j.smith@leeds.ac.uk" in found
+    assert "permissions@elsevier.com" not in found and "editor@journal.org" not in found
+
+
+def test_assign_owner_uses_hint_and_local_part():
+    assert assign_owner("fjgarcia@ual.es", AUTHORS, "F.J. García-López") == 0
+    assert assign_owner("fjgarcia@ual.es", AUTHORS) == 0          # bileşik soyadının parçası
+    assert assign_owner("jsmith@leeds.ac.uk", AUTHORS) == 1       # baş harf + soyadı
+    assert assign_owner("wei.chen@zju.edu.cn", AUTHORS) == 2
+    assert assign_owner("lab-office@pku.edu.cn", AUTHORS) is None  # kimseye benzemiyor
+    assert assign_owner("x@y.org", AUTHORS, "Chen, Wei") == 2  # "Soyadı, Ad" ipucu
+
+
+def test_assign_owner_does_not_guess_between_two_matches():
+    authors = parse_authors({"Authors": "Chen, W.; Chen, L.",
+                             "Author full names": "Chen, Wei (1); Chen, Li (2)"})
+    assert assign_owner("chen@x.edu", authors) is None
+    assert assign_owner("wei.chen@x.edu", authors) == 0
+
+
+def test_jats_maps_emails_to_contributors():
+    xml = """<article><front><article-meta><contrib-group>
+      <contrib contrib-type="author"><name><surname>Smith</surname><given-names>John</given-names></name>
+        <xref ref-type="corresp" rid="c1"/></contrib>
+      <contrib contrib-type="author"><name><surname>Chen</surname><given-names>Wei</given-names></name>
+        <email>wchen@zju.edu.cn</email></contrib>
+      <contrib contrib-type="editor"><name><surname>Ed</surname></name><email>ed@journal.org</email></contrib>
+    </contrib-group><author-notes><corresp id="c1">Correspondence: j.smith@leeds.ac.uk</corresp></author-notes>
+    </article-meta></front></article>"""
+    found = dict(emails_from_jats(xml))
+    assert found["j.smith@leeds.ac.uk"] == "Smith, John"
+    assert found["wchen@zju.edu.cn"] == "Chen, Wei"
+    assert found["ed@journal.org"] == ""  # editör adı yazara bağlanmaz
+
+
+def test_landing_page_meta_tags():
+    html = """<html><head>
+      <meta name="citation_author" content="Smith, John"><meta name="citation_author_email" content="js@leeds.ac.uk">
+      <meta name="citation_author" content="Chen, Wei">
+      <meta name="citation_pdf_url" content="/article/123.pdf"></head>
+      <body><a href="mailto:wchen@zju.edu.cn?subject=hi">mail</a></body></html>"""
+    emails, pdf = parse_landing_page(html)
+    assert dict(emails) == {"js@leeds.ac.uk": "Smith, John", "wchen@zju.edu.cn": ""}
+    assert pdf == "/article/123.pdf"
+
+
+def test_doi_helpers_and_title_match():
+    assert normalize_doi("https://doi.org/10.1000/ABC.123.") == "10.1000/abc.123"
+    assert find_doi("Published online. DOI: 10.1000/abc.123, received 2024") == "10.1000/abc.123"
+    titles = {"10.1/a": "Irrigation and food security under drought", "10.1/b": "Another paper title on soils"}
+    assert match_title("Journal X\nIrrigation and Food Security\nunder Drought\nJ. Smith", titles) == "10.1/a"
+    assert match_title("Nothing here", titles) == ""
+
+
+class FakeFetcher:
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    def get(self, url, kind):
+        self.calls.append((url, kind))
+        return self.answers.get(url, Fetched(False, reason="HTTP 403"))
+
+
+def test_process_paper_statuses():
+    closed = process_paper("10.1/x", {"is_oa": False, "pdf_urls": [], "landing": "", "pmcid": ""}, FakeFetcher({}))
+    assert closed["status"] == ST_CLOSED
+
+    info = {"is_oa": True, "pdf_urls": ["https://pub.example/a.pdf"], "landing": "https://pub.example/a", "pmcid": ""}
+    blocked = process_paper("10.1/x", info, FakeFetcher({}))
+    assert blocked["status"] == ST_BLOCKED and "403" in blocked["note"]
+    assert blocked["link"] == "https://pub.example/a.pdf"
+
+    xml = b"<article><contrib contrib-type='author'><name><surname>Ma</surname></name><email>ma@pku.edu.cn</email></contrib></article>"
+    info_pmc = dict(info, pmcid="PMC123")
+    ok = process_paper("10.1/x", info_pmc, FakeFetcher({
+        "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC123/fullTextXML": Fetched(True, xml)}))
+    assert ok["status"] == ST_OK and ok["source"] == "Europe PMC XML" and ok["emails"] == [("ma@pku.edu.cn", "Ma")]
+
+
+class _Resp(io.BytesIO):
+    def __init__(self, data, status=200):
+        super().__init__(data)
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_polite_fetcher_respects_robots_and_rejects_challenge_pages():
+    pages = {"https://a.example/robots.txt": b"User-agent: *\nDisallow: /private/\n",
+             "https://a.example/ok.pdf": b"%PDF-1.7 ...",
+             "https://a.example/challenge.pdf": b"<html>Just a moment...</html>"}
+    opener = lambda req, timeout: _Resp(pages[req.full_url])  # noqa: E731
+    fetcher = PoliteFetcher(min_interval=0, opener=opener)
+    assert fetcher.get("https://a.example/ok.pdf", "pdf").ok
+    challenge = fetcher.get("https://a.example/challenge.pdf", "pdf")
+    assert not challenge.ok and "bot" in challenge.reason
+    private = fetcher.get("https://a.example/private/x.pdf", "pdf")
+    assert not private.ok and "robots" in private.reason
+
+
+def test_fulltext_contacts_adds_only_new_emails():
+    papers = pd.DataFrame([ROW])
+    known = extract_contacts(papers)
+    results = {"10.1000/abc.123": {"status": ST_OK, "source": "PDF", "emails": [
+        ("j.smith@leeds.ac.uk", ""),            # Scopus'ta zaten var
+        ("fjgarcia@ual.es", "F.J. García-López"),
+        ("lab-office@pku.edu.cn", ""),
+    ]}}
+    extra = fulltext_contacts(papers, results, known)
+    assert list(extra["E-posta"]) == ["fjgarcia@ual.es", "lab-office@pku.edu.cn"]
+    first, second = extra.iloc[0], extra.iloc[1]
+    assert first["Eşleşme"] == MATCH_TEXT_AUTHOR and first["Soyad"] == "García-López" and first["Ülke"] == "Spain"
+    assert second["Eşleşme"] == MATCH_TEXT_ONLY and second["Ülke"] == "China" and second["Yazar Adı"] == ""
+    assert set(extra["Kaynak"]) == {SOURCE_FULLTEXT}
+
+
+def test_deduplicate_keeps_scopus_row_and_merges_sources():
+    papers = pd.DataFrame([ROW])
+    known = extract_contacts(papers).assign(Kaynak="Scopus yazışma adresi")
+    results = {"10.1000/abc.123": {"status": ST_OK, "source": "PDF", "emails": [("fjgarcia@ual.es", "")]}}
+    other = dict(ROW, DOI="10.1000/other", EID="2-s2.0-2", Title="Second paper")
+    other_results = {"10.1000/other": {"status": ST_OK, "source": "PDF", "emails": [("j.smith@leeds.ac.uk", "")]}}
+    extra = pd.concat([fulltext_contacts(papers, results, known),
+                       fulltext_contacts(pd.DataFrame([other]), other_results, known.iloc[0:0])])
+    people = deduplicate(pd.concat([known, extra], ignore_index=True)).set_index("E-posta")
+    assert people.loc["j.smith@leeds.ac.uk", "Makale Sayısı"] == 2
+    assert people.loc["j.smith@leeds.ac.uk", "Kaynak"] == "Scopus yazışma adresi, Makale tam metni"
+    assert people.loc["j.smith@leeds.ac.uk", "Eşleşme"] == "Kesin"
+
+
+if __name__ == "__main__":
+    failed = 0
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print("ok  ", name)
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                print("FAIL", name, "->", repr(exc))
+    sys.exit(1 if failed else 0)

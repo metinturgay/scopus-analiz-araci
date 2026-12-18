@@ -20,10 +20,12 @@ Kaynak, kullanıcının kendi kurum hesabıyla Scopus'tan indirdiği CSV dışa 
 
 | Dosya | Görev |
 |---|---|
-| `app.py` | Yalnız arayüz. İki sekme: **1. Scopus'ta ara** (sorgu hazırlayıcı), **2. CSV'yi yükle ve analiz et**. Kenar çubuğunda ülke filtresi ve liste ayarları. |
+| `app.py` | Yalnız arayüz. Üç sekme: **1. Scopus'ta ara** (sorgu hazırlayıcı), **2. CSV'yi yükle ve analiz et**, **3. Diğer yazarlar (tam metin)** ("Yeni" rozetli). Kenar çubuğundaki ülke filtresi ve liste ayarları 2. ve 3. sekmede ortaktır. |
 | `scopus_parser.py` | CSV okuma, yazışma adresi ayrıştırma, yazar eşleştirme, ülke normalizasyonu, tekilleştirme. Streamlit'e bağımlı değildir. |
 | `scopus_query.py` | Anahtar kelimelerden Scopus gelişmiş arama sorgusu ve sonuç bağlantısı üretir. |
-| `tests/test_parser.py`, `tests/test_query.py` | Uydurma verilerle birim testleri. |
+| `fulltext.py` | 3. sekme: OpenAlex açık erişim sorgusu, kibar indirici, PDF/XML/dergi sayfasından e-posta ayıklama ve yazara bağlama. Streamlit'e bağımlı değildir. |
+| `tools/elsevier_api_test.py` | Elsevier API anahtarı erişim testi (aşağıda). |
+| `tests/test_parser.py`, `tests/test_query.py`, `tests/test_fulltext.py`, `tests/test_api_tool.py` | Uydurma verilerle birim testleri; ağ kullanmaz. |
 | `.streamlit/config.toml` | Dosya başına yükleme sınırı (`maxUploadSize = 500` MB). |
 
 ## Çalışma mantığı (2. sekme)
@@ -81,6 +83,42 @@ girişiyle CSV'yi indirir ve 2. sekmeye yükler.
 - Dışa aktarmada **"Truncate to optimize for Excel" kapalı olmalı**; açıkken yazışma adresinin sonundaki
   e-posta kesiliyor (gerçek veride "email: cui" gibi kesik kayıtlar görüldü; ayrıştırıcı bunları atar).
 
+## Tam metin sekmesi (3. sekme)
+
+Scopus yalnız sorumlu yazarın e-postasını verir; birçok dergi diğer yazarlarınkini de makalede basar.
+Bu sekme 2. sekmede yüklenen makalelerden **yalnız açık erişimli** olanların tam metnini okur.
+
+```
+DOI'ler -> lookup_open_access (OpenAlex, 50'li partiler, anahtarsız)
+  açık erişim -> process_paper:  Europe PMC JATS XML (PMCID varsa) -> PDF (en çok 2 bağlantı)
+                                  -> PDF bağlantısı yoksa dergi sayfası (citation_author_email etiketleri)
+               engellenirse     -> "Tarayıcıda açın": kullanıcı bağlantıyı kendi tarayıcısında açar,
+                                   PDF'i kaydedip sekmeye yükler; makale PDF'teki DOI'den (yoksa başlıktan) bulunur
+  kapalı      -> hiç indirilmez
+e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kullanıcı adında soyadı/ad)
+           -> fulltext_contacts: o makale için Scopus'ta olmayan adresler, Eşleşme =
+              "Tam metin: yazara bağlandı" ya da "Tam metin: yazar belirsiz", Kaynak sütunu
+```
+
+- **Kibarlık kuralları (değiştirmeyin):** aynı siteye aynı anda tek istek ve en az 1 sn ara, robots.txt'ye
+  uyulur, 403/429 ve bot doğrulama sayfası (PDF yerine HTML) "engellendi" sayılır ve **aşılmaya çalışılmaz**.
+  Kullanıcının tarayıcısı otomatik sürülmez; tamamlama elle açma + PDF yükleme ile yapılır. Abonelikli
+  makaleler kurum lisansı gereği toplu indirilmez (kurumun IP aralığı engellenebilir).
+- Paralellik siteler arasındadır (8 iş parçacığı, makaleler `_interleave_by_host` ile siteler arasında
+  dağıtılır). Tek indirme 45 sn'yi aşarsa kesilir. Geçici hatalar ("bağlantı hatası", "zaman aşımı",
+  "sunucu hatası", "PDF okunamadı") düğmeyle yeniden denenir; erişim reddi ve bot doğrulaması denenmez.
+- **PDFium iş parçacığı güvenli değildir:** `pdf_text` tek bir kilitle çalışır. Kilitsiz paralel kullanım
+  süreç içi durumu bozuyor ve süreç yeniden başlayana kadar geçerli PDF'ler de "Data format error" ile
+  açılmıyordu (2026-12-18'de yaşandı).
+- Sonuçlar `st.session_state["fulltext"]` içinde DOI başına tutulur; dosyalar değişince sıfırlanır.
+  İndirilen dosyalar diske yazılmaz.
+- Ölçüm (Ali Hoca dosyası, 2026-12-18): 151 DOI'nin 83'ü açık erişim; 39'u otomatik okundu, 44'ü tarayıcıya
+  kaldı (bot doğrulaması 16, 403 15, robots.txt 7, bağlantı 4…); Scopus'taki ~129 e-postaya 26 yeni eklendi,
+  19'u yazara bağlandı. Kazanç yayıncıya göre çok değişir (MDPI ve bazı küçük dergiler yüksek; Springer,
+  Wiley, T&F neredeyse sıfır).
+- Streamlit notu: sekmelerden biri `st.stop()` çağırırsa sonraki sekmeler hiç çizilmez; bu yüzden sekmeler
+  fonksiyon olarak yazılıp `return` ile çıkar. Sekme adındaki "1." Markdown'da liste sayılır, `1\\.` yazılır.
+
 ## Verilmiş kararlar
 
 - **Tam otomasyon (Scopus API) şimdilik yok.** Araştırma özeti (2026-12):
@@ -103,6 +141,7 @@ girişiyle CSV'yi indirir ve 2. sekmeye yükler.
 ```
 python tests/test_parser.py
 python tests/test_query.py
+python tests/test_fulltext.py
 python -m doctest scopus_query.py
 ```
 

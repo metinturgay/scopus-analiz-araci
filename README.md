@@ -12,8 +12,11 @@ Canlı: https://scopus-twinning.streamlit.app/
 2. Scopus'ta **Export → CSV** ile sonuçları indirin (*Truncate to optimize for Excel* kapalı olsun).
 3. **CSV'yi yükle ve analiz et** sekmesinde bir ya da birden çok CSV'yi yükleyin.
 4. Kenar çubuğundan ülke filtresini seçin ve listeyi Excel olarak indirin.
+5. İsterseniz **Diğer yazarlar (tam metin)** sekmesinde, açık erişimli makalelerin tam metninden sorumlu
+   yazar dışındaki yazarların e-postalarını da ekleyin. Otomatik okunamayan makaleleri kendi tarayıcınızda
+   açıp PDF olarak yükleyebilirsiniz. Abonelikli makaleler indirilmez.
 
-Site Scopus'a kendisi bağlanmaz; yalnız kullanıcının indirdiği dosyaları işler.
+Site Scopus'a kendisi bağlanmaz; yalnız kullanıcının indirdiği dosyaları ve açık erişimli makaleleri işler.
 
 ## Yerelde çalıştırma
 
@@ -22,6 +25,7 @@ pip install -r requirements.txt
 python -m streamlit run app.py
 python tests/test_parser.py
 python tests/test_query.py
+python tests/test_fulltext.py
 ```
 
 Geliştirme notları ve çalışma mantığı: [CLAUDE.md](CLAUDE.md)
