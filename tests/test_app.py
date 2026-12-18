@@ -6,6 +6,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(__file__))
 os.environ.pop("PARTNER_JOBS_DIR", None)
 os.environ.pop("PARTNER_CACHE", None)
 os.environ["PARTNER_SMTP_CONFIG"] = os.path.join(tempfile.gettempdir(), "partner-test-yok", "smtp.conf")
@@ -34,6 +35,37 @@ def test_normal_start_keeps_give_up_counters():
     fetcher._tries["shut.example"] = [5, 0]
     app._start_job([], _state(fetcher))
     assert fetcher.given_up("shut.example")
+
+
+def test_tab3_uses_24_threads_and_known_authors_from_cache():
+    import shutil
+    from pathlib import Path
+
+    import pandas as pd
+    import cache as cache_mod
+    from test_fulltext import ROW
+    from scopus_parser import extract_contacts
+    assert app.JOB_WORKERS == 24
+    papers = pd.DataFrame([ROW])
+    contacts = extract_contacts(papers)
+    root = Path(tempfile.mkdtemp(prefix="partner-app-"))
+    real = app._shared_cache
+    try:
+        store = cache_mod.FulltextCache(root / "fulltext.sqlite")
+        store.put_author_emails({"3": "wchen@zju.edu.cn"})
+        app._shared_cache = lambda: store
+        state = {}
+        app._known_authors(papers, contacts, state)
+        assert state["previous"]["E-posta"].tolist() == ["wchen@zju.edu.cn"]
+        assert "3" in state["known_ids"] and "2" in state["known_ids"]        # önbellek + CSV'deki sorumlu yazar
+        assert len(state["listed"]) == len(contacts) + 1
+        app._shared_cache = lambda: None                                      # Streamlit Cloud: önbellek yok
+        state = {}
+        app._known_authors(papers, contacts, state)
+        assert state["previous"] is None and state["known_ids"] == frozenset({"2"})
+    finally:
+        app._shared_cache = real
+        shutil.rmtree(root)
 
 
 if __name__ == "__main__":

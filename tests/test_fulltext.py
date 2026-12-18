@@ -1,6 +1,8 @@
 """fulltext.py testleri: uydurma veriler, ağ yok. Çalıştırma: python tests/test_fulltext.py"""
 import io
 import urllib.error
+import urllib.parse
+import urllib.request
 import os
 import sys
 
@@ -142,12 +144,13 @@ def test_pmc_batch_lookup():
     assert set(split_pmc_articleset(ARTICLESET)) == {"PMC111", "PMC222"}
     urls = []
 
-    def get_bytes(url):
-        urls.append(url)
+    def get_bytes(url, data=None):
+        urls.append((url, data))
         return ARTICLESET
 
     emails = fetch_pmc_emails(["PMC111", "PMC222", "PMC333"], get_bytes, pause=0)
-    assert len(urls) == 1 and "id=111%2C222%2C333" in urls[0] and "tool=" in urls[0]
+    assert len(urls) == 1 and "?" not in urls[0][0]                       # POST: kimlikler gövdede
+    assert b"id=111%2C222%2C333" in urls[0][1] and b"tool=" in urls[0][1]
     assert emails == {"PMC111": [["ma@pku.edu.cn", "Ma, Li"]], "PMC222": [["k.lee@snu.ac.kr", ""]]}
 
     def get_json(url):
@@ -359,13 +362,13 @@ def test_lookup_reports_failed_batches():
 
     failed = set()
     oa = lookup_open_access(["10.1/good", "10.1/gone", "10.1/bad"], get_json, batch=2, pause=0,
-                            get_bytes=lambda url: b"", failed=failed)
+                            get_bytes=lambda url, data=None: b"", failed=failed)
     assert set(oa) == {"10.1/good"}
     assert failed == {"10.1/bad", "10.1/gone", "10.1/good"}             # OpenAlex'in "bad" partisi + çöken idconv
     failed = set()
     lookup_open_access(["10.1/good", "10.1/gone"], lambda u: {"records": []} if "idconv" in u else
                        {"results": [{"doi": "https://doi.org/10.1/good", "open_access": {"is_oa": False}}]},
-                       pause=0, get_bytes=lambda url: b"", failed=failed)
+                       pause=0, get_bytes=lambda url, data=None: b"", failed=failed)
     assert failed == set()                                              # yanıt geldi, "gone" gerçekten yok
 
 
@@ -386,6 +389,241 @@ def test_reset_give_up_keeps_politeness_state():
     assert fetcher.get("https://shut.example/3.pdf", "pdf").reason == "HTTP 429"         # gerçekten yeniden denendi
     assert calls.count("https://shut.example/robots.txt") == robots_calls                 # robots yeniden indirilmedi
 
+
+
+
+# --------------------------------------------------------------------------- #
+# Hızlandırmalar (OpenAlex/NCBI toplu sorgu, bağlantı sırası, Keep-Alive, erken bırakma)
+# --------------------------------------------------------------------------- #
+
+def _works(url):
+    """OpenAlex taklidi: istenen her DOI için kapalı erişimli bir kayıt."""
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    dois = q["filter"][0][len("doi:"):].split("|")
+    return {"results": [{"doi": "https://doi.org/" + d, "open_access": {"is_oa": False}} for d in dois]}
+
+
+def test_openalex_batches_run_in_parallel_with_idconv_and_rate_limit():
+    import threading
+    import time
+    lock, active, peak, seen, starts = threading.Lock(), [0], [0], [], []
+
+    def get_json(url):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+            seen.append("idconv" if "idconv" in url else "openalex")
+            starts.append(time.monotonic())
+        time.sleep(0.2)
+        with lock:
+            active[0] -= 1
+        return {"records": []} if "idconv" in url else _works(url)
+
+    dois = [f"10.1/{i}" for i in range(1000)]
+    calls = []
+    oa = lookup_open_access(dois, get_json, pause=0.05, get_bytes=lambda url, data=None: b"",
+                            progress=lambda d, t, label: calls.append((d, t, label, threading.current_thread().name)))
+    assert len(oa) == 1000 and seen.count("openalex") == 10                      # 100 DOI/istek
+    assert peak[0] >= 4                                                         # partiler + ID dönüştürücü aynı anda
+    openalex_starts = sorted(t for t, k in zip(starts, seen) if k == "openalex")
+    # hız sınırı ortak (Windows zamanlayıcısı ~16 ms oynar)
+    assert all(b - a >= 0.035 for a, b in zip(openalex_starts, openalex_starts[1:]))
+    assert {c[3] for c in calls} == {threading.current_thread().name}           # ilerleme yalnız çağırandan
+    assert [c[0] for c in calls if c[2] == "OpenAlex"][-1] == 1000
+
+
+def test_openalex_long_url_batch_is_split_and_params_from_env():
+    urls = []
+
+    def get_json(url):
+        urls.append(url)
+        if "idconv" in url:
+            return {"records": []}
+        if urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["per-page"] == ["100"]:
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, None)          # URL çok uzun
+        return _works(url)
+
+    os.environ.update(OPENALEX_MAILTO="ekip@example.org", OPENALEX_API_KEY="anahtar-123")
+    try:
+        failed = set()
+        oa = lookup_open_access([f"10.1/{i}" for i in range(100)], get_json, pause=0,
+                                get_bytes=lambda url, data=None: b"", failed=failed)
+    finally:
+        del os.environ["OPENALEX_MAILTO"], os.environ["OPENALEX_API_KEY"]
+    assert len(oa) == 100 and not failed                                       # iki 50'lik partiyle kurtarıldı
+    openalex = [u for u in urls if "openalex" in u]
+    assert len(openalex) == 3 and all("mailto=ekip%40example.org" in u and "api_key=anahtar-123" in u
+                                      for u in openalex)
+    assert not any("mailto" in u for u in urls if "idconv" in u)                # e-posta NCBI'ye gitmez
+
+
+def test_ncbi_api_key_raises_rate_and_is_sent():
+    from fulltext import NCBI_INTERVAL, NCBI_INTERVAL_KEYED, ncbi_interval
+    urls = []
+    assert ncbi_interval() == NCBI_INTERVAL
+    os.environ["NCBI_API_KEY"] = "ncbi-anahtar"
+    try:
+        assert ncbi_interval() == NCBI_INTERVAL_KEYED <= 0.125                 # saniyede ≤8 istek
+        pmc_ids_for(["10.1/a"], lambda u: urls.append(u) or {"records": []}, pause=0)
+        bodies = []
+        fetch_pmc_emails(["PMC1"], lambda u, data=None: bodies.append(data) or b"", pause=0)
+    finally:
+        del os.environ["NCBI_API_KEY"]
+    assert "api_key=ncbi-anahtar" in urls[0] and b"api_key=ncbi-anahtar" in bodies[0]
+
+
+def test_efetch_uses_big_post_batches_and_recovers_failed_batch_in_parts():
+    bodies = []
+
+    def get_bytes(url, data=None):
+        ids = urllib.parse.parse_qs(data.decode())["id"][0].split(",")
+        bodies.append(ids)
+        if len(ids) > 25 or "13" in ids:                                         # büyük parti ve bir parça düşer
+            raise OSError("NCBI 502")
+        return b"<pmc-articleset>" + b"".join(
+            b'<article><front><article-meta><article-id pub-id-type="pmc">' + i.encode() +
+            b"</article-id><corresp>a" + i.encode() + b"@x.org</corresp></article-meta></front></article>"
+            for i in ids) + b"</pmc-articleset>"
+
+    got = fetch_pmc_emails([f"PMC{i}" for i in range(100)], get_bytes, pause=0)
+    assert [len(b) for b in bodies] == [100, 25, 25, 25, 25]                     # 1 büyük + 4 kurtarma isteği
+    assert len(got) == 75 and "PMC13" not in got and got["PMC99"] == [["a99@x.org", ""]]
+
+
+def test_oa_info_puts_repositories_first_blockers_last_and_keeps_pmid():
+    from fulltext import _oa_info
+    work = {
+        "doi": "https://doi.org/10.1/x", "open_access": {"is_oa": True},
+        "ids": {"pmid": "https://pubmed.ncbi.nlm.nih.gov/12345678"},
+        "best_oa_location": {"pdf_url": "https://www.sciencedirect.com/x.pdf", "source": {"type": "journal"}},
+        "locations": [
+            {"pdf_url": "https://www.mdpi.com/x.pdf", "source": {"type": "journal"}},
+            {"pdf_url": "https://repo.uni.edu/x.pdf", "source": {"type": "repository"}},
+            {"pdf_url": "https://zenodo.org/x.pdf", "source": None},
+            {"pdf_url": "https://europepmc.org/x.pdf", "source": {"type": "repository"}},
+        ],
+    }
+    info = _oa_info(work)
+    assert info["pdf_urls"] == ["https://repo.uni.edu/x.pdf", "https://zenodo.org/x.pdf",
+                                "https://www.mdpi.com/x.pdf", "https://europepmc.org/x.pdf",
+                                "https://www.sciencedirect.com/x.pdf"]
+    assert info["pmid"] == "12345678" and _oa_info({"doi": "x"})["pmid"] == ""
+
+
+def test_process_paper_tries_up_to_four_candidates_in_order():
+    tried = []
+
+    class Fetch:
+        def get(self, url, kind):
+            tried.append(url)
+            return Fetched(False, reason="HTTP 403")
+
+        def slow_host(self, host):
+            return host == "arxiv.org"                                          # robots.txt 15 sn bekletiyor
+
+    urls = ["https://doi.org/10.1/x", "https://link.springer.com/x.pdf", "https://arxiv.org/pdf/x",
+            "https://www.mdpi.com/x.pdf", "https://hal.science/x.pdf", "https://pub.example/x.pdf"]
+    res = process_paper("10.1/x", {"is_oa": True, "pdf_urls": urls, "landing": "", "pmcid": ""}, Fetch())
+    assert tried == ["https://hal.science/x.pdf", "https://www.mdpi.com/x.pdf", "https://pub.example/x.pdf",
+                     "https://doi.org/10.1/x"] and res["status"] == ST_BLOCKED  # eski önbellek kaydı da sıralanır
+
+
+def test_give_up_after_ten_failures_without_any_success():
+    pages = {f"https://bot.example/{i}.pdf": ("http", 403) for i in range(20)}
+    opener, calls = _site(pages)
+    fetcher = PoliteFetcher(min_interval=0, opener=opener, check_robots=False)
+    for i in range(20):
+        fetcher.get(f"https://bot.example/{i}.pdf", "pdf")
+    assert len(calls) == 10 and fetcher.given_up_hosts() == {"bot.example": (10, 0)}
+    assert not PoliteFetcher(min_interval=0, opener=opener, give_up_after=0).given_up("bot.example")
+
+
+def test_rate_limiter_spaces_requests_across_threads():
+    import threading
+    import time
+    from fulltext import RateLimiter
+    limiter, stamps = RateLimiter(0.05), []
+    threads = [threading.Thread(target=lambda: (limiter.wait(), stamps.append(time.monotonic()))) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    stamps.sort()
+    assert all(b - a >= 0.035 for a, b in zip(stamps, stamps[1:]))  # Windows zamanlayıcısı ~16 ms oynar
+
+
+def test_pooled_opener_keeps_connections_alive_and_does_not_follow_redirects():
+    """Gerçek (yerel) bir HTTP sunucusuyla: bağlantı yeniden kullanılır, yönlendirme izlenmez, robots.txt uyulur."""
+    import http.server
+    import threading
+    from fulltext import pooled_opener
+
+    conns = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            conns.append(self.client_address)
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            routes = {"/robots.txt": (200, b"User-agent: *\nDisallow: /secret\n"),
+                      "/a.pdf": (200, b"%PDF-1.4 a"), "/b.pdf": (200, b"%PDF-1.4 b"),
+                      "/move": (302, b""), "/gone": (404, b"yok")}
+            code, body = routes.get(self.path, (404, b""))
+            self.send_response(code)
+            if code == 302:
+                self.send_header("Location", "/b.pdf")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class Server(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):  # istemcinin kapattığı bağlantı: gürültü yapma
+            pass
+
+    server = Server(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        open_ = pooled_opener()
+        with open_(urllib.request.Request(base + "/move"), timeout=5) as r:
+            assert r.status == 302 and r.headers.get("Location") == "/b.pdf"     # izlenmedi
+        try:
+            open_(urllib.request.Request(base + "/gone"), timeout=5)
+            raise AssertionError("HTTPError bekleniyordu")
+        except urllib.error.HTTPError as e:
+            assert e.code == 404
+        fetcher = PoliteFetcher(min_interval=0)                                 # varsayılan: havuzlu açıcı
+        conns.clear()
+        assert fetcher.get(base + "/a.pdf", "pdf").data == b"%PDF-1.4 a"      # robots.txt + PDF
+        assert fetcher.get(base + "/move", "pdf").data == b"%PDF-1.4 b"       # yönlendirme kurallarla izlendi
+        assert fetcher.get(base + "/secret/c.pdf", "pdf").reason == ROBOTS_REASON
+        assert fetcher.get(base + "/gone", "pdf").reason == "HTTP 404"
+        assert fetcher.get(base + "/a.pdf", "pdf").ok
+        assert len(conns) == 1                                                  # 6 istek tek bağlantıda (Keep-Alive)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_previous_author_contacts_from_cached_author_ids():
+    from fulltext import SOURCE_PREVIOUS, author_ids, previous_author_contacts
+    from scopus_parser import MATCH_PREVIOUS
+    papers = pd.DataFrame([ROW])
+    contacts = extract_contacts(papers)
+    assert author_ids(papers) == {"1", "2", "3", "4"}
+    rows = previous_author_contacts(papers, {"3": "wchen@zju.edu.cn", "2": "j.smith@leeds.ac.uk"}, contacts)
+    assert rows["E-posta"].tolist() == ["wchen@zju.edu.cn"]                      # Smith'in adresi zaten listede
+    r = rows.iloc[0]
+    assert (r["Ülke"], r["Scopus Yazar ID"], r["Eşleşme"], r["Kaynak"]) == ("China", "3", MATCH_PREVIOUS, SOURCE_PREVIOUS)
+    assert previous_author_contacts(papers, {}, contacts).empty
 
 
 if __name__ == "__main__":

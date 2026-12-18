@@ -13,10 +13,12 @@ from fulltext import (
     ST_BLOCKED,
     ST_OK,
     PoliteFetcher,
+    author_ids,
     fulltext_contacts,
     lookup_open_access,
     match_title,
     normalize_doi,
+    previous_author_contacts,
     process_paper,
     read_uploaded_pdf,
     reason_kind,
@@ -28,13 +30,16 @@ from scopus_parser import (
     canonical_country,
     combine_exports,
     extract_contacts,
+    known_author_emails,
     paper_key,
     read_scopus_csv,
 )
 from cache import cached_lookup, open_cache
 from completion import NotAResultFile, complete, match_pdf, read_workbook
 from jobs import ALLOWED_DOMAIN, create_job, jobs_dir, queue_position, read_json, valid_recipient
-from report import MODE_ALL, MODE_NO_TR, MODE_SELECT, build_people, paper_scores, prioritize, to_excel
+from report import (
+    MODE_ALL, MODE_NO_TR, MODE_SELECT, build_people, eligible_dois, paper_scores, prioritize, to_excel,
+)
 from scopus_query import (
     DOC_TYPES,
     SEARCH_FIELDS,
@@ -285,7 +290,7 @@ Bulunan adresler kişisel veridir: tek tek iletişim için kullanın, toplu e-po
 """
 
 
-JOB_WORKERS = 8           # siteler arasında paralel; aynı siteye yine tek istek (PoliteFetcher)
+JOB_WORKERS = 24          # siteler arasında paralel; aynı siteye yine tek istek ve ≥1 sn ara (PoliteFetcher)
 REFRESH_SECONDS = 20      # okuma sürerken liste bu aralıkla yenilenir
 HEARTBEAT_SECONDS = 90    # sayfa bu kadar süre yoklamazsa (sekme kapandı) iş kendiliğinden durur
 
@@ -418,6 +423,28 @@ def _handle_uploaded_pdfs(pdfs, papers: pd.DataFrame, state: dict) -> None:
         done[f.file_id] = (f.name, doi, f"{len(emails)} e-posta")
 
 
+def _known_authors(papers: pd.DataFrame, contacts: pd.DataFrame, state: dict) -> None:
+    """E-postası bilinen yazar kimlikleri: aynı CSV'lerde (sorumlu yazar) ve kurum sunucusunda ortak önbellekte
+    (önceki işler). Önbellekten gelenler kişi satırına çevrilir (ağ isteği yok)."""
+    known = known_author_emails(contacts)
+    state["previous"], state["listed"] = None, contacts
+    cache = _shared_cache()
+    if cache is not None and len(papers):
+        found = cache.get_author_emails(author_ids(papers) - set(known))
+        if found:
+            state["previous"] = previous_author_contacts(papers, found, contacts)
+            state["listed"] = pd.concat([contacts, state["previous"]], ignore_index=True)
+            known.update(found)
+    state["known_ids"] = frozenset(known)
+
+
+def _save_known_authors(cache, rows: pd.DataFrame) -> None:
+    try:
+        cache.put_author_emails(known_author_emails(rows))
+    except Exception:  # noqa: BLE001 - önbellek yazılamazsa arayüz sürer
+        pass
+
+
 def _new_contacts(papers: pd.DataFrame, contacts: pd.DataFrame, results: dict, state: dict) -> pd.DataFrame:
     """Tam metinden gelen yeni kişi satırları, artımlı: yalnız sonucu değişen makaleler yeniden işlenir.
 
@@ -528,34 +555,66 @@ def render_fulltext(data, f: dict) -> None:
     if state.get("key") != data["key"]:  # dosyalar değişti: baştan
         _stop_job(state)
         state.clear()
-        state.update(key=data["key"], oa=None, results={})
+        state.update(key=data["key"], oa=None, results={}, asked=set(), eligible={})
+        _known_authors(papers, contacts, state)
+    known_ids = state["known_ids"]
 
-    dois = sorted({d for d in papers["DOI"].map(normalize_doi) if d})
     st.subheader("1 · Açık erişim durumu")
-    if state["oa"] is None:
-        st.write(f"{_fmt(len(dois))} makalenin DOI'si var. Durum OpenAlex'ten sorgulanır "
-                 f"(yaklaşık {max(1, len(dois) // 50 // 4)} dk altında; makale indirilmez).")
-        if st.button("Açık erişim durumunu sorgula", type="primary", disabled=not dois):
+    prefilter = st.toggle(
+        "Yalnız seçilen ülke/e-postasız yazarı olan makaleleri sorgula", value=True, key="ft_prefilter",
+        help="Açıkken yeni adres veremeyeceği bilinen makaleler hiç sorgulanmaz ve indirilmez: tüm yazarları seçilen "
+             "ülkelerin dışında (ya da Türkiye hariç modunda tümü Türkiye'de) olan makaleler ve tüm yazarlarının "
+             "e-postası zaten bilinen makaleler. Ülkesi belirsiz yazarı olan makale sorgulanır.")
+    all_dois = sorted({d for d in papers["DOI"].map(normalize_doi) if d})
+    if prefilter:
+        fkey = (f["mode"], frozenset(f["selected"]))
+        if fkey not in state["eligible"]:
+            state["eligible"][fkey] = eligible_dois(papers, f, normalize_doi, known_ids)
+        dois, skipped = state["eligible"][fkey]
+        dois = sorted(dois)
+        if skipped:
+            st.caption(f"Ön süzgeç: {_fmt(sum(skipped.values()))} / {_fmt(len(all_dois))} makale sorgulanmayacak ("
+                       + "; ".join(f"{k}: {_fmt(v)}" for k, v in skipped.items()) + ").")
+    else:
+        dois = all_dois
+    if state.get("previous") is not None and len(state["previous"]):
+        st.caption(f"{_fmt(state['previous']['E-posta'].str.lower().nunique())} e-posta bu sunucudaki önceki "
+                   "işlerden, Scopus yazar kimliğiyle geldi (ağ isteği yok).")
+    to_ask = [d for d in dois if d not in state["asked"]]
+    if to_ask:
+        first = state["oa"] is None
+        if first:
+            st.write(f"{_fmt(len(dois))} makale sorgulanacak. Durum OpenAlex'ten sorgulanır "
+                     f"(yaklaşık {max(1, round(len(to_ask) / 200 * 0.7 / 60))} dk; makale indirilmez).")
+        else:
+            st.info(f"Süzgeç değişti: {_fmt(len(to_ask))} makalenin açık erişim durumu henüz sorgulanmadı.")
+        if st.button("Açık erişim durumunu sorgula" if first else f"Kalan {_fmt(len(to_ask))} makaleyi sorgula",
+                     type="primary", key="oa_query"):
             bar = st.progress(0.0, text="OpenAlex sorgulanıyor…")
             cache = _shared_cache()
-            state["oa"] = cached_lookup(
-                dois, lookup_open_access, cache,
+            found = cached_lookup(
+                to_ask, lookup_open_access, cache,
                 progress=lambda d, t, label: bar.progress(d / t, text=f"Açık erişim ({label}): {_fmt(d)}/{_fmt(t)} DOI"))
+            state["oa"] = {**(state["oa"] or {}), **found}
+            state["asked"].update(to_ask)
             if cache is not None:
-                hits = cache.get_results([d for d in dois if d in state["oa"] and state["oa"][d]["is_oa"]])
+                hits = cache.get_results([d for d in to_ask if d in found and found[d]["is_oa"]])
                 state["results"].update(hits)
-                state["from_cache"] = len(hits)
+                state["from_cache"] = state.get("from_cache", 0) + len(hits)
+                _save_known_authors(cache, contacts)
             st.rerun()
-        return
+        if first:
+            return
 
     oa = state["oa"]
     results = dict(state["results"])  # arka plan işi yazarken sabit bir kopya üzerinden çalış
-    n_oa = sum(1 for d in dois if d in oa and oa[d]["is_oa"])
-    n_closed = sum(1 for d in dois if d in oa and not oa[d]["is_oa"])
+    asked = [d for d in dois if d in state["asked"]]
+    n_oa = sum(1 for d in asked if d in oa and oa[d]["is_oa"])
+    n_closed = sum(1 for d in asked if d in oa and not oa[d]["is_oa"])
     c1, c2, c3 = st.columns(3)
     c1.metric("Açık erişim", _fmt(n_oa))
     c2.metric("Abonelikli (indirilmez)", _fmt(n_closed))
-    c3.metric("OpenAlex'te bulunamadı", _fmt(len(dois) - n_oa - n_closed))
+    c3.metric("OpenAlex'te bulunamadı", _fmt(len(asked) - n_oa - n_closed))
 
     st.subheader("2 · Otomatik okuma")
     running = _job_active(state.get("job"))
@@ -569,7 +628,7 @@ def render_fulltext(data, f: dict) -> None:
         st.caption(f"Tahmini süre: yaklaşık {max(1, round(len(pending) / 60))} dk. Okuma arka planda sürer; "
                    "bulunanlar listeye parça parça eklenir, istediğiniz an durdurabilirsiniz.")
         if st.button(f"Okumayı başlat ({_fmt(len(pending))} makale)", type="primary", key="start_job"):
-            _start_job(prioritize(pending, oa, paper_scores(papers, normalize_doi)), state)
+            _start_job(prioritize(pending, oa, paper_scores(papers, normalize_doi, known_ids)), state)
             st.rerun()
     _job_monitor(state)
 
@@ -579,7 +638,7 @@ def render_fulltext(data, f: dict) -> None:
         blank = pd.Series("", index=papers.index)
         title_of = {normalize_doi(d): (t, y) for d, t, y in
                     zip(papers["DOI"], papers.get("Title", blank).fillna(""), papers.get("Year", blank).fillna(""))}
-        scores = state.setdefault("scores", paper_scores(papers, normalize_doi))
+        scores = state.setdefault("scores", paper_scores(papers, normalize_doi, known_ids))
         table = pd.DataFrame([{
             "E-postasız yazar": scores.get(r["doi"], 0), "Aç": r["link"], "Neden": reason_kind(r["note"]),
             "Yıl": title_of.get(r["doi"], ("", ""))[1], "Makale": title_of.get(r["doi"], ("", ""))[0],
@@ -620,8 +679,12 @@ def render_fulltext(data, f: dict) -> None:
     st.subheader("Sonuç")
     started = time.monotonic()
     results = dict(state["results"])  # yüklenen PDF'ler ve arka planda yeni bitenler dahil
-    extra = _new_contacts(papers, contacts, results, state)
+    extra = _new_contacts(papers, state["listed"], results, state)
     rev = state["extra_rev"]
+    cache = _shared_cache()
+    if cache is not None and state.get("authors_saved_rev") != rev and len(extra):
+        _save_known_authors(cache, extra)  # tam metinde yazara bağlanan adresler sonraki işler için
+        state["authors_saved_rev"] = rev
     try:
         _render_results(data, f, state, results, extra, contacts, rev)
     finally:
@@ -630,6 +693,9 @@ def render_fulltext(data, f: dict) -> None:
 
 def _render_results(data, f: dict, state: dict, results: dict, extra: pd.DataFrame,
                     contacts: pd.DataFrame, rev) -> None:
+    previous = state.get("previous")
+    if previous is not None and len(previous):
+        extra = pd.concat([previous, extra], ignore_index=True) if len(extra) else previous
     if extra.empty:
         st.info("Henüz tam metinden yeni e-posta bulunmadı.")
         return

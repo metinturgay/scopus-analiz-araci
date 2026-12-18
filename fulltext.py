@@ -18,6 +18,7 @@ Abonelikli (kapalı) makaleler hiç indirilmez: kurum lisansları toplu indirmey
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -25,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import urllib.robotparser
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 import pandas as pd
@@ -32,6 +34,7 @@ from bs4 import BeautifulSoup
 
 from scopus_parser import (
     EMAIL_RE,
+    MATCH_PREVIOUS,
     MATCH_TEXT_AUTHOR,
     MATCH_TEXT_ONLY,
     _clean,
@@ -54,13 +57,25 @@ OPENALEX = "https://api.openalex.org/works"
 NCBI_IDCONV = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
 NCBI_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 NCBI_TOOL = "UluslararasiPartnerBulucu"
-NCBI_INTERVAL = 0.4
+NCBI_INTERVAL = 0.4         # anahtarsız NCBI: saniyede ≤3 istek
+NCBI_INTERVAL_KEYED = 0.12  # NCBI_API_KEY tanımlıysa: saniyede ≤8 istek (NCBI sınırı 10)
+OPENALEX_BATCH = 100        # DOI/istek; 200'lük URL OpenAlex'te HTTP 400 veriyor (18.12.2026 ölçümü)
+OPENALEX_MIN_BATCH = 50     # 400/414 alan parti ikiye bölünüp bu boyuta kadar yeniden denenir
+OPENALEX_WORKERS = 4        # OpenAlex partileri paralel çekilir...
+OPENALEX_RATE = 8           # ...toplamda saniyede en çok bu kadar istekle (OpenAlex sınırı 10)
 MAX_CRAWL_DELAY = 30  # robots.txt bundan uzun bekleme isterse o site hiç okunmaz
 # Sürekli engelleyen site erken bırakılır: ilk GIVE_UP_AFTER denemenin başarı oranı GIVE_UP_SUCCESS'in
 # altındaysa o sitenin kalan makaleleri istek atılmadan "tarayıcıda açın" listesine geçer (kullanıcı
 # kararı 2026-12-18: doi.org ve ScienceDirect'te başarı ~%6 iken saatler harcanıyordu).
 GIVE_UP_AFTER = 30
 GIVE_UP_SUCCESS = 0.10
+GIVE_UP_ZERO_AFTER = 10   # ilk 10 denemenin hiçbiri başarılı değilse 30'u beklemeden bırakılır
+MAX_PDF_CANDIDATES = 4    # makale başına denenen en çok PDF bağlantısı
+SLOW_HOST_DELAY = 2.0     # robots.txt Crawl-delay bundan uzunsa (arXiv 15 sn) site adaylarda sona alınır
+# PDF bağlantı sırası (_oa_info, process_paper): önce açık arşivler, en son sürekli engelleyen yayıncılar.
+REPOSITORY_HOSTS = ("zenodo.org", "hal.science", "archives-ouvertes.fr", "arxiv.org", "biorxiv.org",
+                    "medrxiv.org", "osf.io", "core.ac.uk", "figshare.com", "pdfs.semanticscholar.org")
+HARD_HOSTS = ("sciencedirect.com", "onlinelibrary.wiley.com", "tandfonline.com", "link.springer.com", "doi.org")
 SKIPPED_REASON = "site çoğunlukla engelliyor, denenmedi"
 ROBOTS_REASON = "robots.txt izin vermiyor"  # bellek içi kural: give_up sayacına girmez
 MAX_REDIRECTS = 5
@@ -83,6 +98,7 @@ SOURCE_FULLTEXT = "Makale tam metni"
 SOURCE_UPLOAD = "Yüklenen PDF"
 
 SOURCE_PMC = "PubMed Central XML"
+SOURCE_PREVIOUS = "Önceki makaleden (Scopus Yazar ID)"  # ortak önbellek: ağ isteği yok
 ST_OK = "Okundu"
 ST_BLOCKED = "Tarayıcıda açın"
 ST_CLOSED = "Kapalı erişim"
@@ -135,10 +151,69 @@ def _get_json(url: str, timeout: int = 60) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
-def _get_bytes(url: str, timeout: int = 90) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+def _get_bytes(url: str, timeout: int = 90, data: bytes | None = None) -> bytes:
+    """GET; `data` verilirse form gövdeli POST (NCBI efetch'te uzun kimlik listesi URL'ye sığmaz)."""
+    headers = {"User-Agent": USER_AGENT}
+    if data is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
+
+
+def _host_matches(host: str, names) -> bool:
+    return any(host == n or host.endswith("." + n) or (n.count(".") > 1 and n in host) for n in names)
+
+
+def url_rank(url: str) -> int:
+    """PDF bağlantısının sırası: 0 açık arşiv, 1 diğer, 2 sürekli engelleyen yayıncı."""
+    host = urllib.parse.urlsplit(url or "").netloc.lower()
+    if _host_matches(host, REPOSITORY_HOSTS):
+        return 0
+    return 2 if _host_matches(host, HARD_HOSTS) else 1
+
+
+def _ncbi_key() -> str:
+    return os.environ.get("NCBI_API_KEY", "").strip()
+
+
+def ncbi_interval() -> float:
+    return NCBI_INTERVAL_KEYED if _ncbi_key() else NCBI_INTERVAL
+
+
+def _ncbi_query(q: dict) -> dict:
+    q = dict(q, tool=NCBI_TOOL)
+    if _ncbi_key():
+        q["api_key"] = _ncbi_key()
+    return q
+
+
+def _openalex_query(q: dict) -> dict:
+    """İsteğe bağlı OPENALEX_MAILTO / OPENALEX_API_KEY (sunucuda tanımlanır; koda/depoya yazılmaz)."""
+    q = dict(q)
+    for env, key in (("OPENALEX_MAILTO", "mailto"), ("OPENALEX_API_KEY", "api_key")):
+        if os.environ.get(env, "").strip():
+            q[key] = os.environ[env].strip()
+    return q
+
+
+class RateLimiter:
+    """İş parçacıkları arasında ortak: istek başlangıçları arasında en az `interval` saniye."""
+
+    def __init__(self, interval: float):
+        self.interval = max(0.0, interval)
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def wait(self) -> None:
+        if not self.interval:
+            return
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._next)
+            self._next = start + self.interval
+        if start > now:
+            time.sleep(start - now)
 
 
 def _pmcid_in(*texts) -> str:
@@ -153,8 +228,16 @@ def _oa_info(work: dict) -> dict:
     oa = work.get("open_access") or {}
     best = work.get("best_oa_location") or {}
     locations = [best] + list(work.get("locations") or [])
-    pdfs = list(dict.fromkeys(l["pdf_url"] for l in locations if l and l.get("pdf_url")))
+
+    def rank(loc) -> int:  # açık arşiv (OpenAlex kaynak türü ya da bilinen site) önce; NCBI zaten denenmez
+        host = urllib.parse.urlsplit(loc["pdf_url"]).netloc.lower()
+        repo = ((loc.get("source") or {}).get("type") == "repository") and not _host_matches(host, _NCBI_HOSTS)
+        return 0 if repo else url_rank(loc["pdf_url"])
+
+    with_pdf = [l for l in locations if l and l.get("pdf_url")]
+    pdfs = list(dict.fromkeys(l["pdf_url"] for l in sorted(with_pdf, key=rank)))  # sıralama kararlı
     landing = best.get("landing_page_url") or ((work.get("primary_location") or {}).get("landing_page_url"))
+    pmid = re.sub(r"\D", "", str((work.get("ids") or {}).get("pmid") or ""))  # ".../pubmed.ncbi.nlm.nih.gov/123"
     pmcid = _pmcid_in((work.get("ids") or {}).get("pmcid"),
                       *(l.get(k) for l in locations if l for k in ("pdf_url", "landing_page_url")))
     return {
@@ -164,16 +247,19 @@ def _oa_info(work: dict) -> dict:
         "pdf_urls": pdfs,
         "landing": landing or "",
         "pmcid": pmcid,
+        "pmid": pmid,  # eski önbellek kayıtlarında yok: .get("pmid", "") ile okunmalı
     }
 
 
-def pmc_ids_for(dois, get_json=_get_json, batch: int = 200, pause: float = NCBI_INTERVAL, progress=None,
+def pmc_ids_for(dois, get_json=_get_json, batch: int = 200, pause: float | None = None, progress=None,
                 failed: set | None = None) -> dict[str, str]:
-    """DOI -> PMCID (NCBI ID dönüştürücü; 200 DOI tek istek). İsteği başarısız olan DOI'ler `failed`'a eklenir."""
+    """DOI -> PMCID (NCBI ID dönüştürücü; 200 DOI tek istek). İsteği başarısız olan DOI'ler `failed`'a eklenir.
+    pause None: NCBI sınırına göre (anahtarsız 0,4 sn, NCBI_API_KEY ile 0,12 sn)."""
+    pause = ncbi_interval() if pause is None else pause
     out: dict[str, str] = {}
     dois = list(dois)
     for i in range(0, len(dois), batch):
-        q = {"ids": ",".join(dois[i:i + batch]), "format": "json", "tool": NCBI_TOOL}
+        q = _ncbi_query({"ids": ",".join(dois[i:i + batch]), "format": "json"})
         try:
             data = get_json(f"{NCBI_IDCONV}?{urllib.parse.urlencode(q)}")
         except Exception:  # noqa: BLE001
@@ -206,18 +292,31 @@ def split_pmc_articleset(xml: bytes) -> dict[str, bytes]:
     return out
 
 
-def fetch_pmc_emails(pmcids, get_bytes=_get_bytes, batch: int = 25, pause: float = NCBI_INTERVAL,
-                     progress=None) -> dict[str, list[list[str]]]:
-    """PMCID -> [[e-posta, ad], ...] (NCBI efetch; 25 makale tek istek). Alınamayan makale sözlükte olmaz."""
+def fetch_pmc_emails(pmcids, get_bytes=_get_bytes, batch: int = 100, pause: float | None = None,
+                     progress=None, sub_batch: int = 25) -> dict[str, list[list[str]]]:
+    """PMCID -> [[e-posta, ad], ...] (NCBI efetch, POST; 100 makale tek istek). Parti başarısız olursa
+    `sub_batch`'lik parçalarla bir kez daha denenir. Alınamayan makale sözlükte olmaz (PDF yolundan denenir)."""
+    pause = ncbi_interval() if pause is None else pause
     out: dict[str, list[list[str]]] = {}
     pmcids = list(dict.fromkeys(pmcids))
+
+    def efetch(part) -> dict[str, bytes]:
+        body = urllib.parse.urlencode(_ncbi_query({"db": "pmc", "id": ",".join(p[3:] for p in part)})).encode()
+        return split_pmc_articleset(get_bytes(NCBI_EFETCH, data=body))
+
     for i in range(0, len(pmcids), batch):
         part = pmcids[i:i + batch]
-        q = {"db": "pmc", "id": ",".join(p[3:] for p in part), "tool": NCBI_TOOL}
         try:
-            articles = split_pmc_articleset(get_bytes(f"{NCBI_EFETCH}?{urllib.parse.urlencode(q)}"))
-        except Exception:  # noqa: BLE001 - bu parti PDF yolundan denenir
+            articles = efetch(part)
+        except Exception:  # noqa: BLE001 - büyük parti düştüyse küçük parçalarla kurtarılır
             articles = {}
+            for j in range(0, len(part), sub_batch) if len(part) > sub_batch else ():
+                if pause:
+                    time.sleep(pause)
+                try:
+                    articles.update(efetch(part[j:j + sub_batch]))
+                except Exception:  # noqa: BLE001 - bu parça PDF yolundan denenir
+                    continue
         for pmcid, art in articles.items():
             try:
                 out[pmcid] = [list(x) for x in emails_from_jats(art)]
@@ -230,42 +329,83 @@ def fetch_pmc_emails(pmcids, get_bytes=_get_bytes, batch: int = 25, pause: float
     return out
 
 
-def lookup_open_access(dois, get_json=_get_json, batch: int = 50, pause: float = 0.15,
+def _openalex_batch(part: list[str], get_json) -> list[dict]:
+    """Bir OpenAlex partisi. URL çok uzun (400/414) derse ikiye bölünüp yeniden denenir."""
+    q = _openalex_query({"filter": "doi:" + "|".join(part), "per-page": str(max(len(part), 1)),
+                         "select": "doi,ids,open_access,best_oa_location,locations,primary_location"})
+    try:
+        return get_json(f"{OPENALEX}?{urllib.parse.urlencode(q)}").get("results", [])
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (400, 414) or len(part) <= OPENALEX_MIN_BATCH:
+            raise
+    half = (len(part) + 1) // 2
+    return _openalex_batch(part[:half], get_json) + _openalex_batch(part[half:], get_json)
+
+
+def lookup_open_access(dois, get_json=_get_json, batch: int = OPENALEX_BATCH, pause: float | None = None,
                        progress=None, get_bytes=_get_bytes, pmc: bool = True,
-                       failed: set | None = None) -> dict[str, dict]:
+                       failed: set | None = None, workers: int = OPENALEX_WORKERS) -> dict[str, dict]:
     """DOI listesi için OpenAlex bilgisi, ardından PMC'deki makalelerin e-postaları (toplu, resmî API).
 
-    progress(done, total, label). Ne OpenAlex'te ne PMC'de olan DOI sözlükte yer almaz. `failed` verilirse
+    OpenAlex partileri `workers` iş parçacığıyla, toplamda `pause` saniyede bir istekten (varsayılan
+    1/OPENALEX_RATE) hızlı olmadan çekilir. NCBI ID dönüştürücü ayrı bir servis olduğundan aynı anda,
+    kendi hız sınırıyla (tek iş parçacığı) çalışır; efetch ikisi bitince başlar. NCBI'ye hiçbir an
+    paralel istek gitmez.
+
+    progress(done, total, label) yalnız çağıran iş parçacığından çağrılır (işçinin durdurma denetimi ve
+    Streamlit için gerekli). Ne OpenAlex'te ne PMC'de olan DOI sözlükte yer almaz. `failed` verilirse
     isteği başarısız olan (OpenAlex ya da NCBI ID dönüştürücü) DOI'ler ona eklenir: bunlar "bulunamadı"
     sayılmamalı (önbellek bunları negatif kaydetmez)."""
     clean = sorted({d for d in (normalize_doi(x) for x in dois) if d and "," not in d and "|" not in d})
     out: dict[str, dict] = {}
-    for i in range(0, len(clean), batch):
-        part = clean[i:i + batch]
-        q = {"filter": "doi:" + "|".join(part), "per-page": str(batch),
-             "select": "doi,ids,open_access,best_oa_location,locations,primary_location"}
-        try:
-            data = get_json(f"{OPENALEX}?{urllib.parse.urlencode(q)}")
-        except Exception:  # noqa: BLE001 - bir parti başarısızsa diğerleri sürer
-            data = {"results": []}
-            if failed is not None:
-                failed.update(part)
-        for work in data.get("results", []):
-            doi = normalize_doi(work.get("doi"))
-            if doi:
-                out[doi] = _oa_info(work)
-        if progress:
-            progress(min(i + batch, len(clean)), len(clean), "OpenAlex")
-        if pause:
-            time.sleep(pause)
-    if not pmc or not clean:
+    if not clean:
         return out
+    limiter = RateLimiter(1 / OPENALEX_RATE if pause is None else pause)
+    pmc_failed: set = set()
+    pmc_progress = {"done": 0, "total": 0}
+
+    def openalex(part):
+        limiter.wait()
+        return _openalex_batch(part, get_json)
+
+    pool = ThreadPoolExecutor(max_workers=max(1, workers) + 1, thread_name_prefix="acik-erisim")
+    try:
+        idconv = pool.submit(pmc_ids_for, clean, get_json, failed=pmc_failed,
+                             progress=lambda d, t: pmc_progress.update(done=d, total=t)) if pmc else None
+        parts = {pool.submit(openalex, clean[i:i + batch]): clean[i:i + batch] for i in range(0, len(clean), batch)}
+        pending, done = set(parts), 0
+        while pending:
+            finished, pending = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                try:
+                    works = fut.result()
+                except Exception:  # noqa: BLE001 - bir parti başarısızsa diğerleri sürer
+                    works = []
+                    if failed is not None:
+                        failed.update(parts[fut])
+                for work in works:
+                    doi = normalize_doi(work.get("doi"))
+                    if doi:
+                        out[doi] = _oa_info(work)
+                done += len(parts[fut])
+            if progress:
+                progress(done, len(clean), "OpenAlex")
+        if idconv is None:
+            return out
+        while not idconv.done():  # OpenAlex bitti, ID dönüştürücü sürüyor
+            wait([idconv], timeout=1)
+            if progress:
+                progress(pmc_progress["done"], pmc_progress["total"] or len(clean), "PubMed Central kimlikleri")
+        pmcids = idconv.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    if failed is not None:
+        failed.update(pmc_failed)
 
     step = (lambda label: (lambda d, t: progress(d, t, label))) if progress else (lambda label: None)
-    for doi, pmcid in pmc_ids_for(clean, get_json, progress=step("PubMed Central kimlikleri"),
-                                  failed=failed).items():
+    for doi, pmcid in pmcids.items():
         info = out.setdefault(doi, {"is_oa": True, "oa_status": "", "license": "", "pdf_urls": [],
-                                    "landing": "", "pmcid": ""})
+                                    "landing": "", "pmcid": "", "pmid": ""})
         info["pmcid"] = pmcid
         info["is_oa"] = True  # PMC'deki makale herkese açıktır
     by_pmc = {info["pmcid"]: info for info in out.values() if info.get("pmcid")}
@@ -285,6 +425,83 @@ class Fetched:
     reason: str = ""
 
 
+_DRAIN_LIMIT = 65_536  # okunmamış gövde bundan küçükse okunup atılır, bağlantı yeniden kullanılır
+
+
+def _finish(resp) -> None:
+    """Yanıtı bitirir: küçük gövde (yönlendirme, hata sayfası) okunup atılır ve bağlantı havuza döner;
+    büyük ya da uzunluğu bilinmeyen gövdede bağlantı kapatılır (bir sonraki istek yeni bağlantı açar)."""
+    remaining = getattr(resp, "length_remaining", None)
+    try:
+        if remaining is not None and remaining <= _DRAIN_LIMIT:
+            resp.drain_conn()
+        else:
+            resp.close()
+    except Exception:  # noqa: BLE001
+        resp.close()
+    resp.release_conn()
+
+
+class _PooledResponse:
+    """urllib3 yanıtını PoliteFetcher'ın beklediği urllib biçimine çevirir (status, headers, read)."""
+
+    def __init__(self, resp, errors):
+        self._r, self._errors, self._done = resp, errors, False
+        self.status, self.headers = resp.status, resp.headers
+
+    def read(self, amt: int) -> bytes:
+        try:
+            chunk = self._r.read(amt)
+        except self._errors[0] as exc:  # urllib3 okuma zaman aşımı
+            raise TimeoutError(str(exc)) from exc
+        except self._errors[1] as exc:  # kopan bağlantı vb.
+            raise urllib.error.URLError(exc) from exc
+        if not chunk:
+            self._done = True
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self._done:
+            self._r.release_conn()
+        else:
+            _finish(self._r)
+        return False
+
+
+def pooled_opener():
+    """Keep-Alive destekli bağlantı havuzu (urllib3; Streamlit/requests ile zaten kurulu). Yönlendirme ve
+    yeniden deneme kapalı: yönlendirmeler PoliteFetcher'da adım adım, kurallarıyla izlenir. urllib3 yoksa None.
+
+    Dönen işlev urllib'in `opener.open(req, timeout=)` arayüzündedir: 4xx/5xx'te HTTPError, zaman aşımında
+    TimeoutError, bağlantı hatasında URLError fırlatır; böylece hata nedenleri eskisiyle aynı kalır."""
+    try:
+        import urllib3
+    except ImportError:  # pragma: no cover
+        return None
+    pool = urllib3.PoolManager(num_pools=128, maxsize=1, block=False, retries=False)
+    errors = (urllib3.exceptions.TimeoutError, urllib3.exceptions.HTTPError)
+
+    def open_(req: urllib.request.Request, timeout: float = 20):
+        try:
+            resp = pool.urlopen("GET", req.full_url, headers=dict(req.header_items()), redirect=False,
+                                retries=False, preload_content=False,
+                                timeout=urllib3.Timeout(connect=timeout, read=timeout))
+        except errors[0] as exc:
+            raise TimeoutError(str(exc)) from exc
+        except errors[1] as exc:
+            raise urllib.error.URLError(exc) from exc
+        if resp.status >= 400:
+            headers = resp.headers
+            _finish(resp)
+            raise urllib.error.HTTPError(req.full_url, resp.status, resp.reason or "", headers, None)
+        return _PooledResponse(resp, errors)
+
+    return open_
+
+
 def _location(url: str, headers) -> str:
     loc = headers.get("Location") if headers is not None else None
     return urllib.parse.urljoin(url, loc) if loc else ""
@@ -301,18 +518,20 @@ class PoliteFetcher:
 
     def __init__(self, min_interval: float = 1.0, timeout: int = 20, max_bytes: int = 30_000_000,
                  opener=None, check_robots: bool = True, total_timeout: float = 45,
-                 give_up_after: int = GIVE_UP_AFTER, give_up_success: float = GIVE_UP_SUCCESS):
+                 give_up_after: int = GIVE_UP_AFTER, give_up_success: float = GIVE_UP_SUCCESS,
+                 give_up_zero_after: int = GIVE_UP_ZERO_AFTER):
         self.min_interval = min_interval
         self.timeout = timeout
         self.total_timeout = total_timeout
         self.max_bytes = max_bytes
-        self._open = opener or _NO_REDIRECT_OPENER.open
+        self._open = opener or pooled_opener() or _NO_REDIRECT_OPENER.open  # Keep-Alive; yoksa urllib
         self.check_robots = check_robots
         self._locks: dict[str, threading.Lock] = {}
         self._last: dict[str, float] = {}
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
         self._delay: dict[str, float] = {}
         self.give_up_after, self.give_up_success = give_up_after, give_up_success
+        self.give_up_zero_after = give_up_zero_after
         self._tries: dict[str, list[int]] = {}  # site -> [deneme, başarı]
         self._guard = threading.Lock()
 
@@ -378,8 +597,14 @@ class PoliteFetcher:
         return rp is None or rp.can_fetch(USER_AGENT, url)
 
     def _given_up_locked(self, host: str) -> bool:  # self._guard tutulurken çağrılır
+        """İlk `give_up_after` denemede başarı oranı `give_up_success`'in altındaysa; ya da ilk
+        `give_up_zero_after` denemenin hiçbiri başarılı değilse (ör. art arda 403). give_up_after=0: hiç bırakma."""
         tries, ok = self._tries.get(host, (0, 0))
-        return bool(self.give_up_after) and tries >= self.give_up_after and ok < self.give_up_success * tries
+        if not self.give_up_after:
+            return False
+        if self.give_up_zero_after and tries >= self.give_up_zero_after and ok == 0:
+            return True
+        return tries >= self.give_up_after and ok < self.give_up_success * tries
 
     def given_up(self, host: str) -> bool:
         with self._guard:
@@ -389,6 +614,12 @@ class PoliteFetcher:
         """Bırakılan siteler: {site: (deneme, başarı)}."""
         with self._guard:
             return {h: tuple(t) for h, t in self._tries.items() if self._given_up_locked(h)}
+
+    def slow_host(self, host: str) -> bool:
+        """robots.txt'si uzun bekleme (Crawl-delay) isteyen site (arXiv 15 sn): adaylarda sona alınır ki
+        24 iş parçacığı o sitenin sırasında beklemesin. Henüz robots.txt'si okunmamış site yavaş sayılmaz."""
+        with self._guard:
+            return self._delay.get(host, 0) > SLOW_HOST_DELAY
 
     def reset_give_up(self) -> None:
         """Erken bırakma sayaçlarını sıfırlar (yeniden deneme turu için). robots.txt bilgisi ve siteler arası
@@ -653,7 +884,13 @@ def process_paper(doi: str, info: dict | None, fetcher) -> dict:
     def open_url(u):
         return u and not any(h in urllib.parse.urlsplit(u).netloc.lower() for h in _NCBI_HOSTS)
 
-    pdf_urls = [u for u in (info.get("pdf_urls") or []) if open_url(u)][:2]
+    def order(u):  # önce açık arşiv, en son sürekli engelleyen yayıncı; uzun bekleten site en sona
+        slow = getattr(fetcher, "slow_host", None)
+        return (bool(slow and slow(urllib.parse.urlsplit(u).netloc.lower())), url_rank(u))
+
+    # sıralama kararlı: _oa_info'nun sırası (OpenAlex kaynak türü) aynı sıra içinde korunur; eski önbellek
+    # kayıtları da böylece yeni sıraya girer
+    pdf_urls = sorted((u for u in (info.get("pdf_urls") or []) if open_url(u)), key=order)[:MAX_PDF_CANDIDATES]
     if not pdf_urls and open_url(info.get("landing")):
         page = fetcher.get(info["landing"], "html")
         if page.ok:
@@ -704,6 +941,59 @@ def match_title(first_page: str, titles: dict[str, str]) -> str:
 # --------------------------------------------------------------------------- #
 # Satırlara çevirme
 # --------------------------------------------------------------------------- #
+
+_ID_IN_NAMES = re.compile(r"\((\d+)\)\s*(?:;|$)")
+
+
+def author_ids(papers: pd.DataFrame) -> set[str]:
+    """CSV'lerdeki tüm Scopus yazar kimlikleri."""
+    if "Author full names" not in papers.columns:
+        return set()
+    return {i for ids in papers["Author full names"].fillna("").astype(str).str.findall(_ID_IN_NAMES) for i in ids}
+
+
+def previous_author_contacts(papers: pd.DataFrame, emails_by_id: dict[str, str], known: pd.DataFrame) -> pd.DataFrame:
+    """Ortak önbellekte e-postası bilinen yazar kimliklerinden kişi satırları (ağ isteği yok).
+
+    emails_by_id: FulltextCache.get_author_emails çıktısı. Kimlik bir makalenin yazar listesinde geçiyorsa o makale
+    için satır üretilir (Eşleşme = MATCH_PREVIOUS, Kaynak = SOURCE_PREVIOUS); `known`'da o makale için zaten
+    olan adres eklenmez. Ülke ve kurum, tam metin satırlarındaki gibi yazarın bu makaledeki kurumundan alınır.
+    """
+    columns = list(known.columns) + (["Kaynak"] if "Kaynak" not in known.columns else [])
+    if not emails_by_id or "DOI" not in papers.columns or "Author full names" not in papers.columns:
+        return pd.DataFrame(columns=columns)
+    ids = papers["Author full names"].fillna("").astype(str).str.findall(_ID_IN_NAMES)
+    rows = papers.loc[ids.map(lambda xs: any(x in emails_by_id for x in xs))]
+    seen: dict[str, set] = {}
+    if len(known):
+        for doi, email in zip(known["DOI"].map(normalize_doi), known["E-posta"].astype(str).str.lower()):
+            seen.setdefault(doi, set()).add(email)
+    records = []
+    for row in rows.to_dict("records"):
+        doi = normalize_doi(row.get("DOI"))
+        for a in parse_authors(row):
+            email = emails_by_id.get(a["author_id"])
+            if not email or email in seen.get(doi, set()):
+                continue
+            seen.setdefault(doi, set()).add(email)
+            given, surname = a["given"] or a["initials"], a["surname"]
+            records.append({
+                "Yazar Adı": " ".join(p for p in (given, surname) if p),
+                "Ad": given,
+                "Soyad": surname,
+                "E-posta": email,
+                "Ülke": canonical_country(a["country"]) or country_from_email(email) or a["country"],
+                "Kurum": a["affiliation"],
+                "Scopus Yazar ID": a["author_id"],
+                "Eşleşme": MATCH_PREVIOUS,
+                "Makale Başlığı": _clean(row.get("Title")),
+                "Yıl": _year(row.get("Year")),
+                "DOI": _clean(row.get("DOI")),
+                "EID": _clean(row.get("EID")),
+                "Kaynak": SOURCE_PREVIOUS,
+            })
+    return pd.DataFrame(records, columns=columns)
+
 
 def fulltext_contacts(papers: pd.DataFrame, results: dict[str, dict], known: pd.DataFrame) -> pd.DataFrame:
     """Tam metinden gelen ve o makale için Scopus'ta olmayan e-postaları kişi satırlarına çevirir.

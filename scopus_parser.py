@@ -432,7 +432,37 @@ MATCH_PROBABLE = "Olası"
 MATCH_CORR_ONLY = "Yalnız yazışma adresi"
 MATCH_TEXT_AUTHOR = "Tam metin: yazara bağlandı"   # 3. sekme (fulltext.py)
 MATCH_TEXT_ONLY = "Tam metin: yazar belirsiz"
-_MATCH_RANK = {MATCH_EXACT: 0, MATCH_PROBABLE: 1, MATCH_CORR_ONLY: 2, MATCH_TEXT_AUTHOR: 3, MATCH_TEXT_ONLY: 4}
+MATCH_PREVIOUS = "Önceki makale: Scopus Yazar ID"   # ortak önbellekteki yazar kimliği -> e-posta eşleşmesi
+_MATCH_RANK = {MATCH_EXACT: 0, MATCH_PROBABLE: 1, MATCH_PREVIOUS: 1.5, MATCH_CORR_ONLY: 2, MATCH_TEXT_AUTHOR: 3,
+               MATCH_TEXT_ONLY: 4}
+# Yazar kimliğine e-posta bağlamaya yetecek kadar güvenilir eşleşmeler (yazışma adresi ya da tam metinde yazara
+# bağlanan adres). "Yalnız yazışma adresi" ve "yazar belirsiz" kimliğe bağlı olmadığından girmez.
+TRUSTED_MATCHES = (MATCH_EXACT, MATCH_PROBABLE, MATCH_TEXT_AUTHOR)
+
+
+def known_author_emails(contacts: pd.DataFrame) -> dict[str, str]:
+    """Scopus Yazar ID -> e-posta, yalnız güvenilir eşleşmelerden (TRUSTED_MATCHES).
+
+    Bir kimliğin birden çok adresi varsa en güvenilir eşleşmenin, eşitse en yeni makalenin adresi alınır.
+    Birden çok kimliğe bağlanan adres (ortak laboratuvar/bölüm adresi gibi) hiçbir kimliğe yazılmaz: yanlış
+    kişiye adres vermektense eksik bırakmak yeğdir.
+    """
+    need = {"Scopus Yazar ID", "E-posta", "Eşleşme"}
+    if contacts is None or contacts.empty or not need <= set(contacts.columns):
+        return {}
+    df = contacts[contacts["Eşleşme"].isin(TRUSTED_MATCHES)]
+    ids = df["Scopus Yazar ID"].fillna("").astype(str).str.strip()
+    df = df.assign(_id=ids, _mail=df["E-posta"].astype(str).str.strip().str.lower())
+    df = df[(df["_id"] != "") & df["_mail"].str.contains("@", regex=False)]
+    if df.empty:
+        return {}
+    shared = df.groupby("_mail")["_id"].nunique()
+    df = df[~df["_mail"].isin(shared[shared > 1].index)]
+    year = pd.to_numeric(df["Yıl"], errors="coerce").fillna(0) if "Yıl" in df.columns else 0
+    df = df.assign(_rank=df["Eşleşme"].map(_MATCH_RANK), _year=year)
+    df = df.sort_values(["_id", "_rank", "_year"], ascending=[True, True, False], kind="stable")
+    best = df.drop_duplicates("_id")
+    return dict(zip(best["_id"], best["_mail"]))
 
 
 def match_author(corr_name: str, authors: list[dict]) -> tuple[int | None, str]:

@@ -13,6 +13,7 @@ Adres: https://ardek.selcuk.edu.tr/partner-bul — CyberPanel / OpenLiteSpeed su
   logs/     web.log, worker.log, watchdog.log, update.log
   run/      PID'ler, kilitler, watchdog.last, auto-update işareti
   smtp.conf posta hesabı (600) — depoda yok, yalnız sunucuda
+  api.conf  isteğe bağlı OpenAlex/NCBI anahtarları (600; örnek api.conf.ornek) — depoda yok
 ```
 
 ## Yayın iş akışı
@@ -59,8 +60,11 @@ partner-bul-ctl update [--now]         # GitHub'dan güncelle (açık erişim so
 4. `smtp.conf`: `smtp.conf.ornek` biçiminde, posta.selcuk.edu.tr'de **üniversite** hesabıyla (CyberPanel'de
    açılan @ardek.selcuk.edu.tr kutusu işe yaramaz: sunucu IP'si üniversite ağ geçidinde engelli). İzin 600.
    Hesap bilgisini sunucu sahibi kendisi yazar; depoya ve sohbete girmez.
-5. `~/partner-bul/bin/partner-bul-ctl start`
-6. CyberPanel (yönetici): **Websites → ardek.selcuk.edu.tr → vHost Conf**, sona:
+5. İsteğe bağlı `api.conf` (`deploy/server/api.conf.ornek` biçiminde, izin 600): `NCBI_API_KEY` NCBI
+   isteklerini saniyede 3'ten 8'e çıkarır; `OPENALEX_MAILTO`/`OPENALEX_API_KEY` OpenAlex'e eklenir. Dosya kabuk
+   betiği olarak çalıştırılmaz, yalnız bu üç anahtar okunur; değişince `partner-bul-ctl restart`. Boş bırakılabilir.
+6. `~/partner-bul/bin/partner-bul-ctl start`
+7. CyberPanel (yönetici): **Websites → ardek.selcuk.edu.tr → vHost Conf**, sona:
 
    ```
    extprocessor partnerbul {
@@ -83,7 +87,7 @@ partner-bul-ctl update [--now]         # GitHub'dan güncelle (açık erişim so
    }
    ```
 
-7. Bekçi her 5 dakikada bir çalışmalı (çöken bileşeni ve sunucu yeniden başlayınca siteyi açar):
+8. Bekçi her 5 dakikada bir çalışmalı (çöken bileşeni ve sunucu yeniden başlayınca siteyi açar):
    `*/5 * * * * /home/ardekstats.selcuk.edu.tr/partner-bul/bin/partner-bul-watchdog`
    CyberPanel **Websites → ardekstats.selcuk.edu.tr → Cron Jobs** (süreçlerin kullanıcısı o sitenin).
    Satır **ardekstats** sitesinin altında olmalı: ardek.selcuk.edu.tr altına eklenen satır o sitenin

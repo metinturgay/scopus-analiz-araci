@@ -11,6 +11,10 @@ Saklama süreleri (KVKK; süre dolan kayıt silinir, en uzun süre 2 yıl):
   bulunamayan DOI        30 gün  OpenAlex/PMC'de yok (negatif kayıt): aynı dosyalar yeniden gelince binlerce
                                  DOI yeniden sorulmaz; yeni dizinlenen makale en geç 30 günde fark edilir.
                                  İsteği başarısız olan DOI bulunamadı sayılmaz, kaydedilmez.
+  yazar kimliği -> e-posta 2 yıl  Scopus Yazar ID'si güvenilir bir eşleşmeyle (yazışma adresinde "Kesin"/"Olası"
+                                 ya da tam metinde yazara bağlanan) e-postaya bağlanmış yazar. Süre, adresin son
+                                 kez bir CSV'de ya da tam metinde görüldüğü andan sayılır; önbellekten türetilen
+                                 satırlar süreyi uzatmaz.
 """
 from __future__ import annotations
 
@@ -63,6 +67,8 @@ class FulltextCache:
                         "data TEXT NOT NULL, saved REAL NOT NULL)")
             con.execute("CREATE TABLE IF NOT EXISTS oa (doi TEXT PRIMARY KEY, data TEXT NOT NULL, saved REAL NOT NULL)")
             con.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value REAL)")
+            con.execute("CREATE TABLE IF NOT EXISTS author_email (author_id TEXT PRIMARY KEY, email TEXT NOT NULL, "
+                        "saved REAL NOT NULL)")
         for f in (self.path, Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
             if f.exists():
                 try:
@@ -90,6 +96,7 @@ class FulltextCache:
                             (ST_OK, now - KEEP_OK, ST_OK, now - KEEP_BLOCKED)).rowcount
             n += con.execute("DELETE FROM oa WHERE saved < ? OR (data = ? AND saved < ?)",
                              (now - KEEP_OA, MISSING, now - KEEP_OA_MISSING)).rowcount
+            n += con.execute("DELETE FROM author_email WHERE saved < ?", (now - KEEP_OK,)).rowcount
             con.execute("INSERT OR REPLACE INTO meta VALUES ('purged', ?)", (now,))
         return n
 
@@ -166,13 +173,40 @@ class FulltextCache:
             with self._connect() as con:
                 con.executemany("INSERT OR REPLACE INTO oa VALUES (?, ?, ?)", rows)
 
+    # ------------------------------------------------- yazar kimliği -> e-posta
+    def get_author_emails(self, ids, now: float | None = None) -> dict[str, str]:
+        """Scopus Yazar ID -> e-posta (süresi dolmamış kayıtlar)."""
+        now = time.time() if now is None else now
+        ids = list(dict.fromkeys(str(i).strip() for i in ids if i and str(i).strip()))
+        out: dict[str, str] = {}
+        with self._connect() as con:
+            for i in range(0, len(ids), _CHUNK):
+                part = ids[i:i + _CHUNK]
+                rows = con.execute(f"SELECT author_id, email FROM author_email WHERE saved >= ? AND author_id IN "
+                                   f"({','.join('?' * len(part))})", [now - KEEP_OK, *part]).fetchall()
+                out.update(rows)
+        return out
+
+    def put_author_emails(self, mapping: dict[str, str], now: float | None = None) -> int:
+        """mapping: known_author_emails çıktısı (yalnız güvenilir eşleşmeler). Aynı kimliğin yeni adresi eskisinin
+        yerine geçer."""
+        now = time.time() if now is None else now
+        rows = [(str(a).strip(), str(e).strip().lower(), now) for a, e in mapping.items()
+                if a and str(a).strip() and e and "@" in str(e)]
+        if rows:
+            with self._connect() as con:
+                con.executemany("INSERT OR REPLACE INTO author_email VALUES (?, ?, ?)", rows)
+        return len(rows)
+
     def stats(self) -> dict:
         with self._connect() as con:
             ok = con.execute("SELECT COUNT(*) FROM result WHERE status = ?", (ST_OK,)).fetchone()[0]
             blocked = con.execute("SELECT COUNT(*) FROM result WHERE status != ?", (ST_OK,)).fetchone()[0]
             oa = con.execute("SELECT COUNT(*) FROM oa WHERE data != ?", (MISSING,)).fetchone()[0]
             gone = con.execute("SELECT COUNT(*) FROM oa WHERE data = ?", (MISSING,)).fetchone()[0]
+            ids = con.execute("SELECT COUNT(*) FROM author_email").fetchone()[0]
         return {"okunan": ok, "engelli": blocked, "açık erişim bilgisi": oa, "bulunamayan DOI": gone,
+                "yazar kimliği": ids,
                 "dosya_MB": round(self.path.stat().st_size / 1e6, 1)}
 
 

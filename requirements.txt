@@ -4,3 +4,4 @@ xlsxwriter
 beautifulsoup4
 pypdfium2
 openpyxl  # e-postayla gelen Excel'i geri okumak (elle tamamlama)
+urllib3  # Keep-Alive bağlantı havuzu (requests/streamlit ile zaten gelir; açıkça yazıldı)

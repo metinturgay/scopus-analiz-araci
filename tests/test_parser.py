@@ -196,6 +196,25 @@ def test_empty_csv_raises_value_error():
             raise AssertionError("ValueError bekleniyordu")
 
 
+def test_known_author_emails_uses_only_trusted_and_unambiguous_matches():
+    from scopus_parser import MATCH_CORR_ONLY, MATCH_EXACT, MATCH_PROBABLE, MATCH_TEXT_AUTHOR, MATCH_TEXT_ONLY
+    from scopus_parser import known_author_emails
+    rows = pd.DataFrame([
+        {"Scopus Yazar ID": "1", "E-posta": "Old@x.org", "Eşleşme": MATCH_EXACT, "Yıl": 2019},
+        {"Scopus Yazar ID": "1", "E-posta": "new@x.org", "Eşleşme": MATCH_EXACT, "Yıl": 2024},   # en yeni kazanır
+        {"Scopus Yazar ID": "1", "E-posta": "pdf@x.org", "Eşleşme": MATCH_TEXT_AUTHOR, "Yıl": 2025},  # daha az güvenilir
+        {"Scopus Yazar ID": "2", "E-posta": "b@y.org", "Eşleşme": MATCH_PROBABLE, "Yıl": 2020},
+        {"Scopus Yazar ID": "3", "E-posta": "lab@z.org", "Eşleşme": MATCH_EXACT, "Yıl": 2020},   # ortak adres
+        {"Scopus Yazar ID": "4", "E-posta": "lab@z.org", "Eşleşme": MATCH_EXACT, "Yıl": 2021},
+        {"Scopus Yazar ID": "", "E-posta": "noid@x.org", "Eşleşme": MATCH_EXACT, "Yıl": 2020},
+        {"Scopus Yazar ID": "5", "E-posta": "c@x.org", "Eşleşme": MATCH_CORR_ONLY, "Yıl": 2020},  # kimliğe bağlı değil
+        {"Scopus Yazar ID": "6", "E-posta": "d@x.org", "Eşleşme": MATCH_TEXT_ONLY, "Yıl": 2020},
+        {"Scopus Yazar ID": "7", "E-posta": "e@x.org", "Eşleşme": MATCH_TEXT_AUTHOR, "Yıl": 2020},
+    ])
+    assert known_author_emails(rows) == {"1": "new@x.org", "2": "b@y.org", "7": "e@x.org"}
+    assert known_author_emails(pd.DataFrame()) == {}
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):

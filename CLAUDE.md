@@ -30,13 +30,13 @@ Kaynak, kullanıcının kendi kurum hesabıyla Scopus'tan indirdiği CSV dışa 
 | `scopus_parser.py` | CSV okuma, yazışma adresi ayrıştırma, yazar eşleştirme, ülke normalizasyonu, tekilleştirme. Streamlit'e bağımlı değildir. |
 | `scopus_query.py` | Anahtar kelimelerden Scopus gelişmiş arama sorgusu ve sonuç bağlantısı üretir. |
 | `fulltext.py` | 3. sekme: OpenAlex açık erişim sorgusu, kibar indirici, PDF/XML/dergi sayfasından e-posta ayıklama ve yazara bağlama. Streamlit'e bağımlı değildir. |
-| `report.py` | Kişi listesinin süzülmesi (`build_people`), Excel (`to_excel`), siteler arası sıralama. Arayüz ve işçi ortak kullanır. |
+| `report.py` | Kişi listesinin süzülmesi (`build_people`), ön süzgeç (`eligible_dois`), verim puanı (`paper_scores`), Excel (`to_excel`), siteler arası sıralama. Arayüz ve işçi ortak kullanır. |
 | `jobs.py`, `worker.py`, `mailer.py` | Sunucu modu: iş kuyruğu, arka plan işçisi, e-posta (aşağıda "Kurum sunucusu"). |
 | `completion.py` | Elle tamamlama: e-postayla gelen Excel + kaydedilen PDF'ler → güncel Excel (CSV gerekmez). |
 | `cache.py` | Ortak tam metin önbelleği (SQLite; yalnız kurum sunucusunda, aşağıda "Ortak önbellek"). |
 | `deploy/server/` | Sunucu betikleri (`partner-bul-ctl`, `partner-bul-watchdog`) ve kurulum/yayın kılavuzu (`README.md`). |
 | `tools/elsevier_api_test.py` | Elsevier API anahtarı erişim testi (aşağıda). |
-| `tests/test_*.py` | Uydurma verilerle birim testleri (parser, query, fulltext, server, cache, completion, app, ctl, api_tool); ağ kullanmaz. `test_ctl` gerçek denetimi yalnız Linux'ta yapar (bash + setsid; Windows'ta atlanır). |
+| `tests/test_*.py` | Uydurma verilerle birim testleri (parser, query, report, fulltext, server, cache, completion, app, ctl, api_tool); dış ağ kullanmaz (Keep-Alive testi yerel bir HTTP sunucusu açar). `test_ctl` gerçek denetimi yalnız Linux'ta yapar (bash + setsid; Windows'ta atlanır). |
 | `.streamlit/config.toml` | Dosya başına yükleme sınırı (`maxUploadSize = 500` MB). |
 
 ## Çalışma mantığı (2. sekme)
@@ -100,10 +100,12 @@ Scopus yalnız sorumlu yazarın e-postasını verir; birçok dergi diğer yazarl
 Bu sekme 2. sekmede yüklenen makalelerden **yalnız açık erişimli** olanların tam metnini okur.
 
 ```
-DOI'ler -> lookup_open_access (OpenAlex, 50'li partiler, anahtarsız)
-           -> PubMed Central: NCBI ID dönüştürücü (200 DOI/istek) + efetch JATS (25 makale/istek),
+DOI'ler -> eligible_dois (ön süzgeç, ağ isteği yok; aşağıda)
+        -> lookup_open_access (OpenAlex, 100'lük partiler, 4 iş parçacığı, toplam ≤8 istek/sn)
+           -> aynı anda PubMed Central: NCBI ID dönüştürücü (200 DOI/istek); ikisi bitince efetch JATS
+              (POST, 100 makale/istek; düşen parti 25'lik parçalarla kurtarılır),
               e-postalar oa[doi]["pmc_emails"] içine; PMC'deki makale açık sayılır
-  açık erişim -> process_paper:  pmc_emails doluysa ağ isteği yok -> PDF (en çok 2 bağlantı)
+  açık erişim -> process_paper:  pmc_emails doluysa ağ isteği yok -> PDF (en çok 4 bağlantı, sıralı)
                                   -> PDF bağlantısı yoksa dergi sayfası (citation_author_email etiketleri)
                engellenirse     -> "Tarayıcıda açın": kullanıcı bağlantıyı kendi tarayıcısında açar,
                                    PDF'i kaydedip sekmeye yükler; makale PDF'teki DOI'den (yoksa başlıktan) bulunur
@@ -118,6 +120,34 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
   koşuluyla (saniyede ≤3 istek, `tool` adı; e-posta parametresi gönderilmez) çağrılır; ncbi/europepmc PDF
   bağlantıları hiç denenmez. Ölçüm (10.173 DOI'lik iş): 767 makale PMC'de, 82 istek / ~3,5 dk; 346'sı
   MDPI kuyruğundan çıktı; eski yolda engellenen 211 makale e-posta verdi; e-posta sayısı PDF ile aynı.
+- **Ön süzgeç (2026-12-18, `report.eligible_dois`):** yeni adres veremeyeceği bilinen makaleler açık erişim
+  sorgusuna ve okumaya hiç girmez: (a) ülke seçiminde tüm yazarlarının ülkesi bilinen ve hiçbiri seçilen ülkede
+  olmayan, (b) Türkiye hariç modunda tüm yazarları Türkiye adresli, (c) hedef ülkelerdeki yazarlarının hepsinin
+  e-postası zaten bilinen (yazışma adresi ya da yazar kimliği haritası) makale. Ülkesi belirsiz yazarı olan ve
+  yazar listesi olmayan makale **tutulur** (güvenli taraf). Ülke, tam metin satırına verilecek ülkeyle aynı yoldan
+  bulunur (yazarın kurumu); hızlı okuyucu (`_ids_and_countries`, kurum sonunun son üç parçasıyla önbellekli)
+  gerçek 7.345 makalede `parse_authors` ile birebir aynı sonucu verdi, ~0,1 ms/makale. Bilinen kayıp: ülkesi
+  e-posta uzantısından gelecek "yazar belirsiz" adresler (çok nadir). İşçide her iş açıktır (`meta["prefilter"]`
+  yoksa açık sayılır), sonuç postasında elenen sayı nedenleriyle yazılır; 3. sekmede "Yalnız seçilen
+  ülke/e-postasız yazarı olan makaleleri sorgula" düğmesiyle (varsayılan açık). Süzgeç değişince yalnız henüz
+  sorulmamış DOI'ler için "Kalan N makaleyi sorgula" çıkar; önceki sonuçlar kalır. Ölçüm (yereldeki 3 gerçek
+  CSV, 7.174 DOI): 5 AB ülkesi seçiliyken 963 DOI kaldı (-%87), Türkiye hariç -%8, tüm dünya -%7.
+- **Yazar kimliği → e-posta (2026-12-18):** `known_author_emails` güvenilir eşleşmelerden (Kesin, Olası, "Tam
+  metin: yazara bağlandı") Scopus Yazar ID → e-posta çıkarır; birden çok kimliğe bağlanan adres (ortak
+  laboratuvar adresi) hiçbirine yazılmaz, aynı kimliğin adreslerinden en güvenilir/en yeni seçilir. Bu kimlikler
+  verim puanından ve ön süzgeçten düşülür. Kurum sunucusunda ortak önbellekteki `author_email` tablosu da
+  okunur: başka bir işte bilinen yazar ortak yazar olarak geçince satırı ağ isteği atmadan eklenir (Eşleşme
+  "Önceki makale: Scopus Yazar ID", Kaynak "Önceki makaleden (Scopus Yazar ID)", ülke/kurum bu makaledeki
+  kurumundan). İşçi her işin sonunda, 3. sekme sorguda ve yeni tam metin satırlarında güvenilir eşleşmeleri
+  yazar; önbellekten türetilen satırlar yeniden yazılmaz (saklama süresini uzatmasın). Aynı CSV ikinci kez
+  gelince tam metinden bulunan adres bu kez yazar kimliğinden gelir (aynı kişiler, Kaynak farklı).
+- **PDF bağlantı sırası:** `_oa_info` OpenAlex konumlarını sıralar: önce açık arşivler (kaynak türü
+  "repository" ya da `REPOSITORY_HOSTS`: zenodo, HAL, arXiv, bioRxiv, medRxiv, OSF…; NCBI/EuropePMC hariç),
+  sonra diğer yayıncılar, en son `HARD_HOSTS` (ScienceDirect, Wiley, T&F, Springer link, doi.org).
+  `process_paper` aynı sırayı eski önbellek kayıtlarına da uygular ve en çok 4 aday dener; robots.txt'si
+  2 sn'den uzun bekleten site (arXiv 15 sn, `slow_host`) adaylarda sona alınır ki 24 iş parçacığı onun sırasında
+  beklemesin. Tarayıcı bağlantısı (`browser_link`) da ilk adaydır. `_oa_info` ayrıca `pmid` saklar (eski önbellek
+  kayıtlarında yok: `.get("pmid", "")`).
 - **Sıralama:** `report.prioritize` — PMC'den hazır gelenler önce, sonra Scopus'ta e-postası bilinmeyen
   yazar sayısına göre katmanlar (≥6, 3-5, 1-2, 0), her katman siteler arasında dağıtılır.
 - **Kibarlık kuralları (değiştirmeyin):** aynı siteye aynı anda tek istek ve en az 1 sn ara (robots.txt
@@ -136,6 +166,8 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
   yapıp yine bırakır (bilinçli: site açılmışsa fark edilir; maliyeti küçük). Başarı sayımı makalenin
   sonucuna göre değil, indirme yanıtına göredir: HTML dönen ama makale sayfası olmayan yanıt da başarısızdır.
   Site makaleleri sırayla dağıtıldığından bir sitenin 30 denemeye ulaşması birkaç dakika sürer.
+  Ek kural (`GIVE_UP_ZERO_AFTER = 10`): ilk 10 denemenin hiçbiri başarılı değilse 30 beklenmez.
+  `give_up_after=0` ikisini de kapatır.
   Sayaç yönlendiren siteye değil **son ulaşılan siteye** yazılır (engelleyen bir yayıncı yüzünden tüm doi.org
   bağlantıları bırakılmaz). robots.txt reddi sayılmaz (bellek içi kural; sayılsaydı neden "denenmedi"ye döner
   ve 30 günlük önbellekten düşerdi). Sayaç okumaları kilit altındadır. Geçici hata yeniden denemesinde
@@ -149,8 +181,13 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
   süzgeci uygulanır). **Satır biçimi** (her e-posta tek satır mı) kenar çubuğundan değil Excel'den okunur
   (`Makale Sayısı` sütunu varsa tek satır); yoksa biçimler uyuşmadığında yeni satırların makale bilgisi
   sessizce boş kalıyordu. Ek 20 MB'ı aşarsa önce `_yazarlar` çıkarılır.
-- Paralellik siteler arasındadır (8 iş parçacığı, makaleler `_interleave_by_host` ile siteler arasında
-  dağıtılır). Tek indirme 45 sn'yi aşarsa kesilir. Geçici hatalar ("bağlantı hatası", "zaman aşımı",
+- Paralellik siteler arasındadır (24 iş parçacığı — 2026-12-18'de 8'den çıkarıldı; makaleler
+  `_interleave_by_host` ile siteler arasında dağıtılır; aynı siteye yine tek istek ve ≥1 sn ara). İndirici
+  urllib yerine **Keep-Alive'lı urllib3 havuzu** kullanır (`pooled_opener`; yönlendirme ve yeniden deneme kapalı,
+  hatalar urllib biçimine çevrilir: 4xx/5xx HTTPError, zaman aşımı TimeoutError, bağlantı URLError; küçük
+  yönlendirme/hata gövdeleri okunup bağlantı havuza döner). Testler `opener=` ile sahte ağ verir. Yerelde
+  urllib3 1.26, sunucuda 2.8; testler ikisinde de geçti. Streamlit Cloud belleği düşük: 24 eşzamanlı indirme
+  en kötü durumda 24 × 30 MB tutabilir (PDF'ler genelde birkaç MB). Tek indirme 45 sn'yi aşarsa kesilir. Geçici hatalar ("bağlantı hatası", "zaman aşımı",
   "sunucu hatası", "PDF okunamadı") düğmeyle yeniden denenir; erişim reddi ve bot doğrulaması denenmez.
 - **PDFium iş parçacığı güvenli değildir:** `pdf_text` tek bir kilitle çalışır. Kilitsiz paralel kullanım
   süreç içi durumu bozuyor ve süreç yeniden başlayana kadar geçerli PDF'ler de "Data format error" ile
@@ -215,6 +252,10 @@ tarayıcı kapansa da `worker.py` işi yürütür, tam Excel (Kişiler, Ülke Ö
   eden 5xx) giden kutusunda 7 gün denenmez: hata günlüğe yazılır, kullanıcıya eksiz kısa bir bilgi postası
   gider (`deliver` → "too_big"). Bilgi postası `notify=False` ile gider: o da 552 alırsa (ör. alıcının kutusu
   dolu) bir daha denenmez (önceden sonsuz özyineleme olurdu). Gönderen adresi `smtp.conf`'tan gelir (eski `PARTNER_MAIL_FROM` kaldırıldı).
+- İsteğe bağlı API anahtarları `~/partner-bul/api.conf`'ta (örnek `deploy/server/api.conf.ornek`; ctl yalnız
+  `OPENALEX_MAILTO`, `OPENALEX_API_KEY`, `NCBI_API_KEY` satırlarını okur, dosyayı kabuk betiği olarak
+  çalıştırmaz). `NCBI_API_KEY` varsa NCBI aralığı 0,4 → 0,12 sn ve istekler `api_key` taşır; OpenAlex
+  değişkenleri sorguya eklenir (`mailto` NCBI'ye gönderilmez). Değerleri Claude yazmaz.
 - Kuyruk kuralları (`jobs.py`): toplam 20, adres başına 3 etkin iş. İşçi tektir (flock), işler sırayla;
   tam metin sonuçları dakikada bir `results.json`'a yazılır, yeniden başlayınca sürer; 3 kez yarıda kalan iş
   başarısız sayılır (elle durdurma sayılmaz, SIGTERM). **SIGTERM:** işleyici yalnız bayrak kaldırır (dosyaya
@@ -254,7 +295,8 @@ yükleyebilir; önbellek olmadan koca dosyalar baştan okunurdu. CSV adına gör
 - Saklanan: DOI başına okuma sonucu (durum, kaynak, makalede basılı yazar e-postaları ve adları, not,
   bağlantı) ve açık erişim bilgisi. Makale metni/PDF saklanmaz. Elle yüklenen PDF'lerin sonucu da saklanır.
 - **Saklama süreleri (KVKK, kullanıcı kararı: en çok 2 yıl):** okunan makale 2 yıl, kalıcı engelli
-  (403, bot doğrulaması, robots.txt) 30 gün, açık erişim bilgisi 90 gün; OpenAlex/PMC'de **bulunamayan DOI**
+  (403, bot doğrulaması, robots.txt) 30 gün, yazar kimliği → e-posta 2 yıl (`author_email`; son görüldüğü
+  andan), açık erişim bilgisi 90 gün; OpenAlex/PMC'de **bulunamayan DOI**
   30 gün (negatif kayıt, `oa` tablosunda `{"_missing": true}`); geçici hatalar hiç saklanmaz. Negatif kayıt
   aynı dosyalar yeniden gelince binlerce dizinsiz DOI'nin yeniden sorulmasını önler; isteği başarısız olan
   DOI (`lookup_open_access(failed=...)`) bulunamadı sayılmaz ve kaydedilmez. `cached_lookup`un dönüşü
@@ -263,6 +305,10 @@ yükleyebilir; önbellek olmadan koca dosyalar baştan okunurdu. CSV adına gör
 - Web süreci ve işçi aynı dosyayı paylaşır (WAL, her çağrı kendi bağlantısını açıp kapatır; Windows'ta
   kapanmayan bağlantı dosyayı kilitliyordu). Yarıda kalıp sürdürülen işin okudukları da önbelleğe yazılır.
 - Boyut: kayıt başına ~270 bayt; 1 milyon makale ~300 MB disk, belleğe yüklenmez.
+- **Açık erişim sorgusu hızı (2026-12-18 ölçümü, aynı 7.174 gerçek DOI, NCBI anahtarsız):** eski sıralı yol
+  290 sn / 200 istek (OpenAlex 144, ID dönüştürücü 36, efetch 20); yeni yol 115 sn / 113 istek (72 / 36 / 5),
+  sonuç birebir aynı (6.889 bulunan, 3.567 açık, 475 PMC e-postalı). Kalan sürenin çoğu NCBI'nin anahtarsız
+  saniyede 3 istek sınırı; 200'lük OpenAlex partisi HTTP 400 veriyor (URL ~6.300 karakter), 100'lük ~3.300.
 
 ## Verilmiş kararlar
 
@@ -286,6 +332,7 @@ yükleyebilir; önbellek olmadan koca dosyalar baştan okunurdu. CSV adına gör
 ```
 python tests/test_parser.py
 python tests/test_query.py
+python tests/test_report.py      # ön süzgeç ve verim puanı
 python tests/test_fulltext.py
 python tests/test_server.py      # Excel'i geri okumak için openpyxl ister (yalnız test)
 python tests/test_cache.py

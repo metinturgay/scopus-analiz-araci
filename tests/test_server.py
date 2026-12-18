@@ -33,8 +33,9 @@ CSV = pd.DataFrame([{
     "Correspondence Address": "A. Kaya; Selçuk Üniversitesi, Konya, Turkey; email: akaya@selcuk.edu.tr",
     "Title": "Closed paper", "Year": "2023", "DOI": "10.1000/abc.2", "EID": "2-s2.0-2",
 }, {
-    "Authors": "Lee, K.", "Author full names": "Lee, Kim (4)",
-    "Authors with affiliations": "Lee, Kim, Seoul National University, Seoul, South Korea",
+    "Authors": "Lee, K.; Park, J.", "Author full names": "Lee, Kim (4); Park, Jin (5)",  # Park'ın e-postası yok
+    "Authors with affiliations": ("Lee, Kim, Seoul National University, Seoul, South Korea; "
+                                  "Park, Jin, Seoul National University, Seoul, South Korea"),
     "Correspondence Address": "K. Lee; Seoul National University, Seoul, South Korea; email: klee@snu.ac.kr",
     "Title": "Blocked paper", "Year": "2022", "DOI": "10.1000/abc.3", "EID": "2-s2.0-3",
 }]).to_csv(index=False).encode("utf-8")
@@ -419,6 +420,71 @@ def test_size_notice_rejected_too_does_not_recurse():
         tries.clear()
         assert worker.flush_outbox(root, sender=full_mailbox, force=True) == 0   # giden kutusu yolunda da
         assert len(tries) == 2 and not list((root / worker.OUTBOX).glob("*.eml"))
+    finally:
+        shutil.rmtree(root)
+
+
+
+def test_prefilter_skips_papers_that_cannot_give_new_addresses():
+    """Ülke seçimi İspanya: Kore'deki makale ve tek yazarlı (e-postası bilinen) makale hiç sorgulanmaz."""
+    root = _new_root()
+    try:
+        asked = []
+
+        def lookup(dois, **kw):
+            asked.extend(dois)
+            return {d: OA[d] for d in dois if d in OA}
+
+        f = dict(FILTERS, mode="Ülke seçimi", selected={"Spain"})
+        meta = _job(root, filters=f)
+        outbox, fetcher = Outbox(), FakeFetcher()
+        assert worker.process(root / meta["id"], fetcher=fetcher, lookup=lookup, sender=outbox, cache=None) == "done"
+        assert asked == ["10.1000/abc.1"] and fetcher.calls == []         # yalnız İspanyol yazarlı makale
+        body = outbox[0].get_body(("plain",)).get_content()
+        # Türk tek yazarlı makale de ülke koşuluna önce takılır (ülke denetimi önce yapılır)
+        assert ("Ön süzgeç: 2 makale açık erişim sorgusuna ve tam metin okumaya gönderilmedi (seçilen ülkelerde "
+                "yazarı yok: 2)") in body
+        sheets = pd.read_excel(io.BytesIO(next(outbox[0].iter_attachments()).get_content()), sheet_name=None)
+        assert set(sheets["Kişiler"]["E-posta"]) == {"fjgarcia@ual.es"}      # sonuç süzgeçsiz işle aynı
+
+        asked.clear()                                                    # ön süzgeç kapalı iş: hepsi sorulur
+        meta = _job(root, email="baska@selcuk.edu.tr", filters=f)
+        meta_path = root / meta["id"] / "meta.json"
+        write_json(meta_path, dict(read_json(meta_path), prefilter=False))
+        worker.process(root / meta["id"], fetcher=FakeFetcher(), lookup=lookup, sender=Outbox(), cache=None)
+        assert sorted(asked) == sorted(OA)
+    finally:
+        shutil.rmtree(root)
+
+
+def test_downloads_run_with_24_threads():
+    assert worker.WORKERS == 24     # aynı siteye yine tek istek ve ≥1 sn ara (PoliteFetcher kilidi)
+
+
+def test_known_author_ids_from_cache_give_addresses_without_network():
+    """Önceki bir işte yazara bağlanan adres, sonraki işte ortak yazar olarak geçtiğinde ağ isteği atılmadan gelir."""
+    import cache as cache_mod
+    root = _new_root()
+    try:
+        store = cache_mod.FulltextCache(root / "c" / "fulltext.sqlite")
+        store.put_author_emails({"5": "jin.park@snu.ac.kr"})              # Park başka bir işten biliniyor
+        asked = []
+
+        def lookup(dois, **kw):
+            asked.extend(dois)
+            return {d: OA[d] for d in dois if d in OA}
+
+        meta = _job(root)
+        outbox, fetcher = Outbox(), FakeFetcher()
+        worker.process(root / meta["id"], fetcher=fetcher, lookup=lookup, sender=outbox, cache=store)
+        assert "10.1000/abc.3" not in asked                              # Kore makalesinde aranacak kimse kalmadı
+        sheets = pd.read_excel(io.BytesIO(next(outbox[0].iter_attachments()).get_content()), sheet_name=None)
+        people = sheets["Kişiler"].set_index("E-posta")
+        assert people.loc["jin.park@snu.ac.kr", "Kaynak"] == "Önceki makaleden (Scopus Yazar ID)"
+        assert people.loc["jin.park@snu.ac.kr", "Ülke"] == "South Korea"
+        # bu işin güvenilir eşleşmeleri de saklandı (Scopus "Kesin" + tam metinde yazara bağlanan)
+        assert store.get_author_emails(["1", "2", "3", "4"]) == {
+            "1": "fjgarcia@ual.es", "2": "j.smith@leeds.ac.uk", "3": "akaya@selcuk.edu.tr", "4": "klee@snu.ac.kr"}
     finally:
         shutil.rmtree(root)
 

@@ -60,6 +60,26 @@ def test_update_restart_keeps_manually_stopped_component_stopped():
         shutil.rmtree(home, ignore_errors=True)
 
 
+def test_api_conf_exports_only_whitelisted_keys_without_running_it():
+    if not SUPPORTED:
+        print("atlandı (bash/setsid yok)")
+        return
+    home, env = _sandbox()
+    try:
+        (home / "partner-bul" / "api.conf").write_text(
+            "# yorum\nNCBI_API_KEY = abc123\r\nOPENALEX_MAILTO=ekip@example.org\nOPENALEX_API_KEY=\n"
+            "PATH=/kotu\nEVIL=$(touch " + str(home / "calisti") + ")\n")
+        _ctl(env, "start", "worker")
+        environ = Path(f"/proc/{_pid(home, 'worker')}/environ").read_bytes().split(b"\0")
+        assert b"NCBI_API_KEY=abc123" in environ and b"OPENALEX_MAILTO=ekip@example.org" in environ
+        assert not any(e.startswith(b"OPENALEX_API_KEY=") or e.startswith(b"EVIL=") for e in environ)
+        assert b"PATH=/kotu" not in environ and not (home / "calisti").exists()   # komut çalıştırılmadı
+    finally:
+        _ctl(env, "stop")
+        time.sleep(0.5)
+        shutil.rmtree(home, ignore_errors=True)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

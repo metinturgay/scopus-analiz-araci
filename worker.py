@@ -29,18 +29,20 @@ import pandas as pd
 PUBLIC_URL = os.environ.get("PARTNER_PUBLIC_URL", "https://ardek.selcuk.edu.tr/partner-bul")
 
 from fulltext import (
-    RETRYABLE, SOURCE_SCOPUS, ST_BLOCKED, ST_OK, PoliteFetcher, fulltext_contacts, lookup_open_access,
-    normalize_doi, process_paper, reason_kind,
+    RETRYABLE, SOURCE_SCOPUS, ST_BLOCKED, ST_OK, PoliteFetcher, author_ids, fulltext_contacts, lookup_open_access,
+    normalize_doi, previous_author_contacts, process_paper, reason_kind,
 )
 from cache import cached_lookup, open_cache
 from jobs import ACTIVE, jobs_dir, list_jobs, read_json, update_meta, write_json
 from mailer import MailNotConfigured, MAX_ATTACHMENT, build_message, send
-from report import MODE_NO_TR, MODE_SELECT, author_table, build_people, paper_scores, prioritize, to_excel
-from scopus_parser import combine_exports, extract_contacts, read_scopus_csv
+from report import (
+    MODE_NO_TR, MODE_SELECT, author_table, build_people, eligible_dois, paper_scores, prioritize, to_excel,
+)
+from scopus_parser import combine_exports, extract_contacts, known_author_emails, read_scopus_csv
 
 log = logging.getLogger("partner-bul")
 
-WORKERS = 8               # siteler arasında paralel; aynı siteye tek istek (PoliteFetcher)
+WORKERS = 24              # siteler arasında paralel; aynı siteye yine tek istek ve ≥1 sn ara (PoliteFetcher)
 CHECKPOINT_SECONDS = 60
 MAX_ATTEMPTS = 3
 POLL_SECONDS = 10
@@ -92,9 +94,13 @@ def _read_inputs(job_dir: Path) -> tuple[pd.DataFrame, int, list[str]]:
 
 
 def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_open_access,
-                   progress=lambda text: None, cache=None) -> tuple[dict, dict]:
-    """Açık erişim sorgusu + tam metin okuma; ara sonuçlar diske yazılır, yeniden başlayınca sürer."""
-    dois = list(dict.fromkeys(d for d in papers["DOI"].map(normalize_doi) if d)) if "DOI" in papers.columns else []
+                   progress=lambda text: None, cache=None, dois=None, known_ids=None) -> tuple[dict, dict]:
+    """Açık erişim sorgusu + tam metin okuma; ara sonuçlar diske yazılır, yeniden başlayınca sürer.
+
+    dois: sorgulanacak DOI'ler (ön süzgeçten geçenler); None ise tümü. known_ids: e-postası bilinen yazar
+    kimlikleri (okuma sırası için)."""
+    if dois is None:
+        dois = list(dict.fromkeys(d for d in papers["DOI"].map(normalize_doi) if d)) if "DOI" in papers.columns else []
     oa = read_json(job_dir / "oa.json")
     if oa is None:
         progress(f"Açık erişim sorgusu ({_fmt(len(dois))} DOI)")
@@ -136,7 +142,7 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
             pool.shutdown(wait=not _stop.is_set(), cancel_futures=True)
 
     pending = [d for d in dois if d in oa and oa[d]["is_oa"] and d not in results]
-    run(prioritize(pending, oa, paper_scores(papers, normalize_doi)), "Tam metin")
+    run(prioritize(pending, oa, paper_scores(papers, normalize_doi, known_ids)), "Tam metin")
     retry = [d for d, r in results.items() if r["status"] == ST_BLOCKED and reason_kind(r["note"]) in RETRYABLE
              and not r.get("retried")]
     for d in retry:  # geçici hatalar bir kez daha denenir
@@ -153,12 +159,12 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
 BLOCKED_COLUMNS = ["E-postasız Yazar", "Neden", "Bağlantı", "Yıl", "Makale", "DOI", "Ayrıntı"]
 
 
-def blocked_table(papers: pd.DataFrame, results: dict) -> pd.DataFrame:
+def blocked_table(papers: pd.DataFrame, results: dict, known_ids=None) -> pd.DataFrame:
     """Okunamayan makaleler, en çok yeni adres verebilecekler (e-postası bilinmeyen yazar sayısı) önce."""
     blank = pd.Series("", index=papers.index)
     info = {normalize_doi(d): (t, y) for d, t, y in zip(
         papers.get("DOI", blank), papers.get("Title", blank).fillna(""), papers.get("Year", blank).fillna(""))}
-    scores = paper_scores(papers, normalize_doi)
+    scores = paper_scores(papers, normalize_doi, known_ids)
     rows = [{"E-postasız Yazar": scores.get(r["doi"], 0), "Neden": reason_kind(r["note"]), "Bağlantı": r["link"],
              "Yıl": info.get(r["doi"], ("", ""))[1], "Makale": info.get(r["doi"], ("", ""))[0], "DOI": r["doi"],
              "Ayrıntı": r["note"]}
@@ -197,15 +203,37 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env")
 
     blocked = authors = None
     combined = contacts
+    cache = open_cache() if cache == "env" else cache
+    known = known_author_emails(contacts)  # aynı CSV'lerde başka makalenin sorumlu yazarı olarak bilinenler
+    previous = contacts.iloc[0:0]
+    if cache is not None and len(papers):  # önceki işlerden bilinen yazarlar: ağ isteği yok
+        found = cache.get_author_emails(author_ids(papers) - set(known))
+        previous = previous_author_contacts(papers, found, contacts)
+        known.update(found)
+        if len(previous):
+            combined = pd.concat([contacts.assign(Kaynak=SOURCE_SCOPUS), previous], ignore_index=True)
+            lines.append("Önceki işlerden Scopus yazar kimliğiyle gelen e-posta (ağ isteği yok): "
+                         f"{_fmt(previous['E-posta'].str.lower().nunique())}")
+    known_ids = frozenset(known)
+    extra = contacts.iloc[0:0]
     if meta["fulltext"] and len(papers):
-        cache = open_cache() if cache == "env" else cache
         fetcher = fetcher or PoliteFetcher(min_interval=1.0)
-        oa, results = read_fulltexts(job_dir, papers, fetcher, lookup, progress, cache)
+        todo = None
+        if meta.get("prefilter", True):
+            progress("Ön süzgeç: yeni adres veremeyecek makaleler ayıklanıyor")
+            todo, skipped = eligible_dois(papers, f, normalize_doi, known_ids)
+            if skipped:
+                lines.append(f"Ön süzgeç: {_fmt(sum(skipped.values()))} makale açık erişim sorgusuna ve tam metin "
+                             "okumaya gönderilmedi (" + "; ".join(f"{k}: {_fmt(v)}" for k, v in skipped.items())
+                             + ")")
+        oa, results = read_fulltexts(job_dir, papers, fetcher, lookup, progress, cache, todo, known_ids)
         dropped_hosts = getattr(fetcher, "given_up_hosts", dict)()
         progress("Liste hazırlanıyor")
-        extra = fulltext_contacts(papers, results, contacts)
-        combined = pd.concat([contacts.assign(Kaynak=SOURCE_SCOPUS), extra], ignore_index=True)
-        blocked = blocked_table(papers, results)
+        listed = pd.concat([contacts, previous], ignore_index=True) if len(previous) else contacts
+        extra = fulltext_contacts(papers, results, listed)
+        combined = pd.concat([x for x in (contacts.assign(Kaynak=SOURCE_SCOPUS), previous, extra) if len(x)]
+                             or [contacts.assign(Kaynak=SOURCE_SCOPUS)], ignore_index=True)
+        blocked = blocked_table(papers, results, known_ids)
         authors = author_table(papers, set(blocked["DOI"]), normalize_doi)
         n_oa = sum(1 for v in oa.values() if v["is_oa"])
         n_ok = sum(1 for r in results.values() if r["status"] == ST_OK)
@@ -219,6 +247,11 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env")
                          "Makaleler' sayfasında): " + ", ".join(
                              f"{h} ({t} denemede {ok} başarılı)" for h, (t, ok) in sorted(dropped_hosts.items())))
 
+    if cache is not None:  # güvenilir eşleşmeler (CSV + tam metinde yazara bağlanan) sonraki işler için
+        try:
+            cache.put_author_emails(known_author_emails(pd.concat([contacts, extra], ignore_index=True)))
+        except Exception:  # noqa: BLE001 - önbellek yazılamazsa sonuç yine gider
+            log.exception("yazar kimliği önbelleğe yazılamadı")
     progress("Excel hazırlanıyor")
     people = build_people(combined, f)
     data = to_excel(people, blocked, authors)

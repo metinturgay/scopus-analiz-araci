@@ -1,0 +1,11 @@
+# Uluslararası Partner Bulucu: isteğe bağlı API ayarları (hepsi boş bırakılabilir; site anahtarsız da çalışır).
+# Kullanım: bu dosyayı ~/partner-bul/api.conf olarak kopyalayın, izni 600 yapın (chmod 600), değerleri yazın,
+# sonra ~/partner-bul/bin/partner-bul-ctl restart. Dosya kabuk betiği olarak çalıştırılmaz; yalnız aşağıdaki
+# üç anahtar okunur. Depoya gerçek değer yazılmaz.
+
+# OpenAlex "polite pool": iletişim adresi (isteklere mailto= olarak eklenir; NCBI'ye gönderilmez).
+OPENALEX_MAILTO=
+# OpenAlex API anahtarı (varsa).
+OPENALEX_API_KEY=
+# NCBI E-utilities anahtarı: tanımlıysa NCBI istekleri saniyede 3 yerine en çok 8 olur (NCBI sınırı 10).
+NCBI_API_KEY=

@@ -23,6 +23,18 @@ export PARTNER_CACHE="$ROOT/cache/fulltext.sqlite"  # ortak tam metin önbelleğ
 export PYTHONUNBUFFERED=1
 mkdir -p "$RUN" "$LOGS" "$PARTNER_JOBS_DIR"
 
+# İsteğe bağlı API ayarları: ~/partner-bul/api.conf (izin 600; örnek deploy/server/api.conf.ornek).
+# Kabuk betiği olarak çalıştırılmaz: satırlar ANAHTAR=değer diye okunur, yalnız bu üç anahtar alınır.
+if [[ -f $ROOT/api.conf ]]; then
+  while IFS='=' read -r key value || [[ -n $key ]]; do
+    key="${key//[[:space:]]/}"; value="${value%$'\r'}"
+    value="${value#"${value%%[![:space:]]*}"}"; value="${value%"${value##*[![:space:]]}"}"
+    case $key in
+      OPENALEX_MAILTO|OPENALEX_API_KEY|NCBI_API_KEY) [[ -n $value ]] && export "$key=$value" ;;
+    esac
+  done < "$ROOT/api.conf"
+fi
+
 pid_of() {  # çalışıyorsa PID'i yazar
   local f="$RUN/$1.pid"
   [[ -f $f ]] && kill -0 "$(cat "$f")" 2>/dev/null && cat "$f"

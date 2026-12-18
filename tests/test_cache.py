@@ -91,7 +91,12 @@ def test_second_job_reads_nothing_again():
         (calls1, body1, xl1), (calls2, body2, xl2) = bodies
         assert calls1 and calls2 == []                                   # ikinci işte siteye hiç istek yok
         assert "önbellekten geldi" in body2 and "önbellekten" not in body1
-        assert xl1["Kişiler"].equals(xl2["Kişiler"])
+        people1, people2 = xl1["Kişiler"].set_index("E-posta"), xl2["Kişiler"].set_index("E-posta")
+        assert set(people1.index) == set(people2.index)                  # aynı kişiler
+        # İlk işte tam metinden yazara bağlanan adres, ikincide makale hiç sorulmadan yazar kimliğinden gelir
+        assert people1.loc["fjgarcia@ual.es", "Kaynak"] == "Makale tam metni"
+        assert people2.loc["fjgarcia@ual.es", "Kaynak"] == "Önceki makaleden (Scopus Yazar ID)"
+        assert "Scopus yazar kimliğiyle gelen e-posta (ağ isteği yok): 1" in body2
     finally:
         shutil.rmtree(root)
 
@@ -180,6 +185,23 @@ def test_missing_records_expire_after_30_days_and_are_purged():
         assert cache.purge(now=t0 + KEEP_OA_MISSING + 60) == 1           # yalnız negatif kayıt silindi
         assert cache.get_oa(["10.1/var"], now=t0 + KEEP_OA_MISSING + 60) == {"10.1/var": {"is_oa": False}}
         assert cache.purge(now=t0 + KEEP_OA + 60) == 1                   # bulunan bilgi 90 günde
+    finally:
+        shutil.rmtree(root)
+
+
+def test_author_emails_are_kept_two_years_and_purged():
+    root, cache = _cache()
+    try:
+        now = time.time()
+        assert cache.put_author_emails({"57190000001": "A@X.org", "": "y@x.org", "3": "not-an-email"}, now=now) == 1
+        assert cache.get_author_emails(["57190000001", "999"], now=now) == {"57190000001": "a@x.org"}
+        cache.put_author_emails({"57190000001": "new@x.org"}, now=now + 10)        # yeni adres eskisinin yerine
+        assert cache.get_author_emails(["57190000001"], now=now + 10) == {"57190000001": "new@x.org"}
+        late = now + 10 + KEEP_OK + 1
+        assert cache.get_author_emails(["57190000001"], now=late) == {}             # süresi dolan okunmaz
+        assert cache.stats()["yazar kimliği"] == 1
+        cache.purge(now=late)                                                     # ve silinir
+        assert cache.stats()["yazar kimliği"] == 0
     finally:
         shutil.rmtree(root)
 
