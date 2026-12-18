@@ -129,7 +129,10 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
   o sitenin kalan makaleleri istek atılmadan "tarayıcıda açın" listesine geçer (`SKIPPED_REASON`,
   indirici başına; sonuç postasında bırakılan siteler sayılarıyla yazılır). Gerekçe: 48.941 DOI'lik işte
   doi.org (1.897) ve ScienceDirect (1.398) makalelerinde başarı ~%6 iken saatler harcanıyordu. Bedeli bu
-  sitelerdeki ~%6'lık kısım. Denenmeyen makale önbelleğe yazılmaz; sonraki iş yeniden dener.
+  sitelerdeki ~%6'lık kısım. Denenmeyen makale önbelleğe yazılmaz; sonraki iş site başına ~30 deneme
+  yapıp yine bırakır (bilinçli: site açılmışsa fark edilir; maliyeti küçük). Başarı sayımı makalenin
+  sonucuna göre değil, indirme yanıtına göredir: HTML dönen ama makale sayfası olmayan yanıt da başarısızdır.
+  Site makaleleri sırayla dağıtıldığından bir sitenin 30 denemeye ulaşması birkaç dakika sürer.
 - **Elle tamamlama (2026-12-18):** okunamayan makaleler (sekmede ve Excel'in "Okunamayan Makaleler"
   sayfasında) e-postası bilinmeyen yazar sayısına göre sıralıdır (`E-postasız Yazar`); Excel'de bağlantılar
   tıklanır. Sunucu Excel'i gizli `_yazarlar` sayfasında bu makalelerin yazar listelerini taşır; 3. sekmedeki
@@ -171,18 +174,26 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
 
 Aynı kod iki yerde çalışır. `PARTNER_JOBS_DIR` tanımlı değilse (Streamlit Cloud) davranış değişmez.
 Tanımlıysa 2. sekmede **"Sunucuda işle, sonucu e-postayla al"** bölümü çıkar: CSV'ler iş klasörüne yazılır,
-tarayıcı kapansa da `worker.py` işi yürütür, tam Excel (Kişiler, Ülke Özeti, Okunamayan Makaleler) e-postayla gider.
+tarayıcı kapansa da `worker.py` işi yürütür, tam Excel (Kişiler, Ülke Özeti, Okunamayan Makaleler, gizli
+`_yazarlar`) e-postayla gider. Kullanıcı okunamayanları 3. sekmede bu Excel'le, CSV yüklemeden tamamlar.
 
 - Adres: https://ardek.selcuk.edu.tr/partner-bul (OpenLiteSpeed vekil bağlamı → 127.0.0.1:8501, websocket
   `/partner-bul/_stcore/stream`). Süreçler `ardek4026` kullanıcısıyla, `~/partner-bul/{app,venv,jobs,logs,run,bin}`.
   Yönetim: `~/partner-bul/bin/partner-bul-ctl start|stop|restart|status [web|worker]`; bekçi
   `partner-bul-watchdog` CyberPanel Cron Jobs'tan her 5 dk (ardekstats sitesi altında; `run/watchdog.last`
-  son çalışmayı gösterir).
+  son çalışmayı gösterir). Cron satırı **ardekstats** sitesine eklenmeli: CyberPanel'de her site kendi Linux
+  kullanıcısıyla çalışır, ardek.selcuk.edu.tr altına eklenen satır `ardek3213` olarak boşa çalışıyordu.
+- **Bekçi kilidi (2026-12-18 hatası):** bekçi `flock` kilidini 9 numaralı tanımlayıcıda tutar. Başlattığı
+  web/işçi bu tanımlayıcıyı devralırsa kilit hiç bırakılmaz ve bekçi bir daha çalışmaz (otomatik güncelleme
+  sonrası 2 saat böyle kaldı). Bu yüzden bekçideki her `"$CTL"` çağrısı `9>&-` alır; bekçiye yeni bir
+  başlatma çağrısı eklerken bunu unutmayın. Doğrulama: `ls -l /proc/$(cat run/worker.pid)/fd | grep watchdog.lock`
+  boş olmalı.
 - **Güncelleme GitHub'dan:** `~/partner-bul/app` depo kopyasıdır (herkese açık depo, anahtar yok).
   `partner-bul-ctl update` `origin/main`'i çeker; değişiklik varsa `requirements.txt` değiştiyse paketleri
   kurar, `deploy/server/*` betiklerini `bin/`'e kopyalar, web ve işçiyi yeniden başlatır (süren iş kaldığı
-  yerden sürer; yalnız açık erişim sorgusu sırasında yeniden başlatma o sorguyu baştan yaptırır).
-  `logs/update.log` geçmişi tutar. Sunucuda elle değişiklik varsa güncelleme durur. Açık erişim sorgusu
+  yerden sürer). Bir iş açık erişim sorgusundaysa güncelleme o adım bitene kadar ertelenir (`--now` ile
+  beklemeden). `update` `bin/`'i depodakiyle ezer: sunucuda betiğe elle yapılan düzeltme commit edilmezse
+  sonraki güncellemede kaybolur. `logs/update.log` geçmişi tutar. Sunucuda elle değişiklik varsa güncelleme durur. Açık erişim sorgusu
   2.000 DOI'lik parçalarla önbelleğe yazılır (`cached_lookup`); yarıda kalan sorgu yalnız kalan parçaları sorar.
 - E-posta: **kimlik doğrulamalı SMTP** (posta.selcuk.edu.tr:587, STARTTLS). Sunucunun kendi postfix'i
   KULLANILAMAZ: mailgateway.selcuk.edu.tr bu IP'yi reddediyor (`550 … blocked using TrendAI Email Reputation
@@ -197,6 +208,21 @@ tarayıcı kapansa da `worker.py` işi yürütür, tam Excel (Kişiler, Ülke Ö
   günlüğe e-posta adresi yazılmaz. Geçici hatalar bir kez yeniden denenir.
 - Sunucunun çıkış IP'si kampüs adresidir: tam metin istekleri üniversite adına gider; kibarlık kuralları
   burada daha da önemli.
+- SSH (ardek4026) yalnız kampüs ağından ya da VPN'den açılır; VPN düşünce "Connection refused" verir.
+  Site ve otomatik yayın SSH'a bağlı değildir.
+- **Gerçek iş ölçümleri (2026-12-18, aynı 5 CSV, 48.941 DOI, 11.006'sı açık erişim, 3.227'si PMC'den):**
+
+  | | 1. çalıştırma | 2. çalıştırma (önbellekle) |
+  |---|---|---|
+  | Açık erişim sorgusu | ~29 dk | < 7 dk (önbellekten) |
+  | Tam metin | ~1 sa 22 dk (erken bırakma 14:35'te, iş sürerken eklendi) | ~11 dk |
+  | Önbellekten gelen | 4.861 | 6.588 |
+  | Toplam / posta eki | 1 sa 51 dk (13:52→15:43 UTC) / 7,7 MB | 16 dk (16:47→17:02 UTC) / 9,8 MB (yeni biçim) |
+
+  İkinci çalıştırmada okunacak 4.327 makalenin 4.039'u erken bırakmayla istek atılmadan geçti; yalnız 4'ü
+  okundu. Kalanlar ağırlıkla doi.org (1.848) ve ScienceDirect (1.326) idi. İlk çalıştırmada hızlı okunan
+  siteler bitince kalan siteler (doi.org, ScienceDirect, Springer) neredeyse her isteği reddediyordu; erken
+  bırakma bu yüzden eklendi. Süre tahmini yaparken "denenmedi" makalelerin anında geçtiğini hesaba katın.
 
 ## Ortak önbellek (2026-12-18)
 

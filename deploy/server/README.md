@@ -35,6 +35,10 @@ Adres: https://ardek.selcuk.edu.tr/partner-bul — CyberPanel / OpenLiteSpeed su
 her çalışmasında (5 dk) `update` dener; push en geç ~5 dk sonra sunucuda olur. Yaptığı güncellemeler
 `logs/watchdog.log` ve `logs/update.log`'a yazılır. Bekçi cron'dan çalışmıyorsa otomatik yayın da çalışmaz;
 `cat ~/partner-bul/run/watchdog.last` son çalışma zamanını gösterir. Kapatmak: işaret dosyasını silin.
+İlk gerçek deneme 2026-12-18: push'tan sonra sunucu ~5 dk içinde kendini güncelledi (2f1f0eb).
+
+`update` `bin/` betiklerini depodakilerle değiştirir: sunucuda betiğe elle bir düzeltme yapıldıysa
+commit/push edilmeden bir sonraki güncellemede kaybolur.
 
 ## Günlük yönetim
 
@@ -93,3 +97,8 @@ partner-bul-ctl update [--now]         # GitHub'dan güncelle (açık erişim so
 - Site açılmıyor: `partner-bul-ctl status`; sağlık "ok" ise sorun vHost'tadır.
 - İş ilerlemiyor: `jobs/<id>/meta.json` içindeki `progress`; 3 kez yarıda kalan iş başarısız sayılır ve
   kullanıcıya hata postası gider.
+- Bekçi çalışmıyor (`watchdog.last` eski): önce cron satırının **ardekstats** sitesinde olduğuna bakın.
+  Satır doğruysa kilidi bir süreç tutuyor olabilir: `ls -l /proc/$(cat run/web.pid)/fd | grep watchdog.lock`.
+  Doluysa `partner-bul-ctl restart` (SSH'tan) kilidi bırakır. 2026-12-18'de bekçinin yeniden başlattığı
+  süreçler kilidi devralmıştı; bekçideki her `"$CTL"` çağrısı bu yüzden `9>&-` alır.
+- SSH "Connection refused": SSH yalnız kampüs ağından/VPN'den açılır.

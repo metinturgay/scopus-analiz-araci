@@ -17,6 +17,13 @@ e-postayla gelir) · https://scopus-twinning.streamlit.app/
    yazar dışındaki yazarların e-postalarını da ekleyin. Otomatik okunamayan makaleleri kendi tarayıcınızda
    açıp PDF olarak yükleyebilirsiniz. Abonelikli makaleler indirilmez.
 
+**Büyük dosyalar (kurum sunucusu):** 2. sekmedeki "Sunucuda işle, sonucu e-postayla al" bölümüyle analiz
+tarayıcı kapansa da sürer; tam Excel `@selcuk.edu.tr` adresine gelir. Excel'deki **Okunamayan Makaleler**
+sayfası en çok yeni adres verebilecek makaleler başta olacak şekilde sıralıdır. Bağlantıları açıp PDF'leri
+kaydedin, sonra Excel'i ve PDF'leri 3. sekmedeki **E-postayla gelen Excel'i tamamla** bölümüne yükleyin:
+CSV'leri yeniden yüklemeden güncel Excel'i alırsınız. Daha önce okunan makaleler sunucuda 2 yıl saklanır;
+aynı dosyaları yeniden göndermek çok daha kısa sürer.
+
 Site Scopus'a kendisi bağlanmaz; yalnız kullanıcının indirdiği dosyaları ve açık erişimli makaleleri işler.
 
 ## Yerelde çalıştırma
@@ -29,6 +36,7 @@ python tests/test_query.py
 python tests/test_fulltext.py
 python tests/test_server.py
 python tests/test_cache.py
+python tests/test_completion.py
 ```
 
 ## Yayın
