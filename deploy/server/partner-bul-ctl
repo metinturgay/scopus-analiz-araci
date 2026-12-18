@@ -4,8 +4,10 @@
 #   partner-bul-ctl update [--now]   GitHub'dan (main) çeker; değişiklik varsa paketleri ve betikleri
 #                            günceller, çalışan bileşenleri yeniden başlatır (elle durdurulmuş olan
 #                            durdurulmuş kalır). Süren iş kaldığı yerden devam eder.
-#                            Bir iş açık erişim sorgusundaysa güncelleme sorgu bitene kadar ertelenir
-#                            (--now ile beklemeden yapılır).
+#                            Bir iş açık erişim sorgusundaysa güncelleme sorgu bitene kadar ertelenir;
+#                            sitede açık oturum (bağlantı) varsa en çok 1 saat ertelenir (dosya
+#                            yüklerken site altından yeniden başlamasın). --now ile beklemeden yapılır.
+#   partner-bul-ctl sessions         siteye açık bağlantı sayısı (yeniden başlatmadan önce bakın)
 # web: Streamlit (127.0.0.1:8501, yol /partner-bul; dışarıya OpenLiteSpeed vekil bağlamıyla açılır)
 # worker: e-postayla teslim edilen işleri yürüten işçi (worker.py)
 # "stop" elle durdurma işareti bırakır; bekçi ve update bu bileşene dokunmaz. "start" işareti kaldırır.
@@ -16,7 +18,8 @@ APP="$ROOT/app"
 PY="$ROOT/venv/bin/python"
 RUN="$ROOT/run"
 LOGS="$ROOT/logs"
-PORT=8501
+PORT=${PARTNER_PORT:-8501}
+UPDATE_WAIT_MAX=${PARTNER_UPDATE_WAIT:-3600}  # açık oturum varken güncellemenin en çok bekleyeceği süre (sn)
 BASE=partner-bul
 export PARTNER_JOBS_DIR="$ROOT/jobs"
 export PARTNER_CACHE="$ROOT/cache/fulltext.sqlite"  # ortak tam metin önbelleği (2 yıl saklama, cache.py)
@@ -34,6 +37,10 @@ if [[ -f $ROOT/api.conf ]]; then
     esac
   done < "$ROOT/api.conf"
 fi
+
+open_sessions() {  # web sürecine açık TCP bağlantısı (her açık sekme bir websocket; yükleme de bir bağlantı)
+  { ss -tn state established "( sport = :$PORT )" 2>/dev/null || true; } | tail -n +2 | wc -l
+}
 
 pid_of() {  # çalışıyorsa PID'i yazar
   local f="$RUN/$1.pid"
@@ -91,6 +98,20 @@ update() {
     echo "ertelendi: bir iş açık erişim sorgusunda (${new:0:7} bekliyor; beklemeden: update --now)"
     return 0
   fi
+  local wait_file="$RUN/update.wait" now n sha since
+  now=$(date +%s)
+  if [[ ${1:-} != --now ]] && n=$(open_sessions) && (( n > 0 )); then
+    # İlk ertelemenin zamanı dosyada; aynı sürüm için UPDATE_WAIT_MAX dolunca oturum olsa da güncellenir.
+    if ! { [[ -f $wait_file ]] && read -r sha since <"$wait_file" && [[ $sha == "$new" && $since =~ ^[0-9]+$ ]]; }; then
+      since=$now; echo "$new $since" >"$wait_file"
+    fi
+    if (( now - since < UPDATE_WAIT_MAX )); then
+      echo "ertelendi: sitede $n açık bağlantı var (${new:0:7} bekliyor, en geç $(( (since + UPDATE_WAIT_MAX - now + 59) / 60 )) dk; beklemeden: update --now)"
+      return 0
+    fi
+    echo "sitede $n açık bağlantı var ama $(( UPDATE_WAIT_MAX / 60 )) dk beklendi; güncelleniyor"
+  fi
+  rm -f "$wait_file"
   local req_changed
   req_changed=$(git diff --name-only "$old" "$new" -- requirements.txt)
   git reset -q --hard "$new"
@@ -116,6 +137,7 @@ restart_running() {  # update sonrası: yalnız elle durdurulmamış bileşenler
 cmd=${1:-status}
 if [[ $cmd == update ]]; then update "${2:-}"; exit $?; fi
 if [[ $cmd == restart-running ]]; then restart_running; exit $?; fi
+if [[ $cmd == sessions ]]; then open_sessions; exit 0; fi
 parts=${2:-"web worker"}
 for c in $parts; do
   case $cmd in

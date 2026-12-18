@@ -28,7 +28,8 @@ done
 
 if [[ -f $RUN/auto-update ]]; then
   out=$("$CTL" update 9>&- 2>&1) || note "otomatik güncelleme başarısız: $(echo "$out" | tr '\n' ' ')"
-  [[ $out == güncellendi* ]] && note "otomatik güncelleme: $(echo "$out" | head -1)"
+  # açık oturum yüzünden beklemiş güncellemede "güncellendi" ilk satır değildir
+  if upd=$(grep -m1 '^güncellendi' <<<"$out"); then note "otomatik güncelleme: $upd"; fi
 fi
 
 for c in web worker; do

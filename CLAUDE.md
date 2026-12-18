@@ -76,8 +76,16 @@ Russian Federation → Russia, Viet Nam → Vietnam, Türkiye → Turkey…). "T
 olanları ve `.tr` ile biten tüm e-postaları çıkarır.
 
 Önbellek: `analyse()` sonucu dosya grubu anahtarıyla (ad, boyut, yükleme kimliği) saklanır; filtre
-değişince yeniden okunmaz. Her dosya yüklemesi bittiğinde sayfa yeniden çalışır ve özet güncellenir.
-Yeni dosya eklenince önceki dosyalar da baştan işlenir; kullanıcı bunun değişmesini istemedi.
+değişince yeniden okunmaz.
+
+**"Analiz et" düğmesi (2026-12-18, kullanıcı isteği):** dosyalar yüklenirken analiz yapılmaz. Kutunun altında
+**sunucuya gerçekten ulaşan** dosyalar (ad, boyut) listelenir; kullanıcı hepsi bitince "Analiz et"e basar
+(`st.session_state["analysed_key"]`). Analizden sonra dosya eklenir/çıkarılırsa analiz geçersiz olur
+("Dosyalar değişti"), metrikler ve sunucu formu kaybolur. Analizden sonra "Analiz edilen dosyalar" tablosu
+dosya başına makale sayısını gösterir (`stats["per_file"]`, yükleme kimliğine göre), sunucu formu
+"Gönderilecek dosyalar" satırını. Gerekçe: canlıda 5 CSV yüklenirken site yeniden başladı; tarayıcı kutusu 5 dosya
+gösterirken sunucuda yalnız sonradan yüklenen 2'si vardı ve iş 2 dosyayla gidecekti. Streamlit yüklenen dosyayı
+süreç belleğinde tutar: web yeniden başlayınca kaybolur, kutuda görünmeye devam eder.
 
 ## Scopus'ta ara sekmesi (1. sekme)
 
@@ -239,7 +247,10 @@ tarayıcı kapansa da `worker.py` işi yürütür, tam Excel (Kişiler, Ülke Ö
   `partner-bul-ctl update` `origin/main`'i çeker; değişiklik varsa `requirements.txt` değiştiyse paketleri
   kurar, `deploy/server/*` betiklerini `bin/`'e kopyalar, web ve işçiyi yeniden başlatır (süren iş kaldığı
   yerden sürer). Bir iş açık erişim sorgusundaysa güncelleme o adım bitene kadar ertelenir (`--now` ile
-  beklemeden). `update` `bin/`'i depodakiyle ezer: sunucuda betiğe elle yapılan düzeltme commit edilmezse
+  beklemeden). Sitede açık bağlantı varsa (`ss`, web portuna kurulu TCP bağlantısı: açık sekmenin websocket'i,
+  süren yükleme) güncelleme en çok 1 saat ertelenir (`run/update.wait`; `PARTNER_UPDATE_WAIT`), sonra yine yapılır.
+  Elle `restart` öncesi `partner-bul-ctl sessions` 0 olmalı (Claude da önce buna bakar). `update` `bin/`'i
+  depodakiyle ezer: sunucuda betiğe elle yapılan düzeltme commit edilmezse
   sonraki güncellemede kaybolur. `logs/update.log` geçmişi tutar. Sunucuda elle değişiklik varsa güncelleme durur. Açık erişim sorgusu
   2.000 DOI'lik parçalarla önbelleğe yazılır (`cached_lookup`); yarıda kalan sorgu yalnız kalan parçaları sorar.
 - E-posta: **kimlik doğrulamalı SMTP** (posta.selcuk.edu.tr:587, STARTTLS). Sunucunun kendi postfix'i

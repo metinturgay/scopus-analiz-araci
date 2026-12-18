@@ -80,6 +80,77 @@ def test_api_conf_exports_only_whitelisted_keys_without_running_it():
         shutil.rmtree(home, ignore_errors=True)
 
 
+def _git(cwd, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args], cwd=cwd,
+                   check=True, capture_output=True, timeout=60)
+
+
+def test_update_waits_while_site_has_open_sessions_but_not_forever():
+    if not (SUPPORTED and shutil.which("git") and shutil.which("ss")):
+        print("atlandı (bash/setsid/git/ss yok)")
+        return
+    import socket
+    home, env = _sandbox()
+    root = home / "partner-bul"
+    origin = home / "origin"
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    client = socket.create_connection(("127.0.0.1", port))   # açık bir sekme yerine
+    peer, _ = listener.accept()
+    env = dict(env, PARTNER_PORT=str(port))
+    try:
+        (origin / "deploy" / "server").mkdir(parents=True)
+        for f in ("partner-bul-ctl", "partner-bul-watchdog"):
+            shutil.copy(CTL.parent / f, origin / "deploy" / "server" / f)
+        (origin / "surum.txt").write_text("1")
+        _git(origin, "init", "-q", "-b", "main")
+        _git(origin, "add", "-A")
+        _git(origin, "commit", "-q", "-m", "ilk")
+        shutil.rmtree(root / "app")
+        _git(home, "clone", "-q", str(origin), str(root / "app"))
+        (origin / "surum.txt").write_text("2")
+        _git(origin, "commit", "-q", "-am", "yeni")
+        head = lambda: subprocess.run(["git", "-C", str(root / "app"), "rev-parse", "HEAD"],  # noqa: E731
+                                      capture_output=True, text=True).stdout
+        old = head()
+
+        assert _ctl(env, "sessions").strip() == "1"
+        out = _ctl(env, "update")
+        assert "ertelendi: sitede 1 açık bağlantı var" in out and "en geç 60 dk" in out
+        assert head() == old and (root / "run" / "update.wait").exists()
+        since = (root / "run" / "update.wait").read_text().split()[1]
+        _ctl(env, "update")                                   # ikinci erteleme ilk zamanı korur
+        assert (root / "run" / "update.wait").read_text().split()[1] == since
+
+        out = _ctl(dict(env, PARTNER_UPDATE_WAIT="0"), "update")   # süre doldu: oturum olsa da güncellenir
+        assert "beklendi; güncelleniyor" in out and "güncellendi" in out
+        assert head() != old and not (root / "run" / "update.wait").exists()
+    finally:
+        for s in (client, peer, listener):
+            s.close()
+        _ctl(env, "stop")
+        time.sleep(0.5)
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def test_update_without_sessions_does_not_wait():
+    if not (SUPPORTED and shutil.which("ss")):
+        print("atlandı (bash/setsid/ss yok)")
+        return
+    import socket
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    home, env = _sandbox()
+    try:
+        assert _ctl(dict(env, PARTNER_PORT=str(port)), "sessions").strip() == "0"
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

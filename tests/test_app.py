@@ -76,6 +76,15 @@ def test_message_when_nothing_is_left_to_query():
     assert "Ön süzgeçten geçen makale yok: 1.234 makalenin" in msg and "düğmeyi kapatıp" in msg
 
 
+def test_file_table_lists_reached_files_with_paper_counts():
+    from types import SimpleNamespace as F
+    files = [F(name="a.csv", size=210_400_000, file_id="1"), F(name="b.csv", size=185_600_000, file_id="2")]
+    before = app.file_table(files)
+    assert before.columns.tolist() == ["Dosya", "Boyut (MB)"] and before["Boyut (MB)"].tolist() == [210.4, 185.6]
+    after = app.file_table(files, {"1": 12345})
+    assert after["Makale"].tolist() == ["12.345", "okunamadı"]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

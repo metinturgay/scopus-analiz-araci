@@ -29,6 +29,10 @@ Adres: https://ardek.selcuk.edu.tr/partner-bul — CyberPanel / OpenLiteSpeed su
    - Bir iş **açık erişim sorgusundaysa** güncelleme o adım bitene kadar ertelenir ("ertelendi" yazar;
      beklemeden: `update --now`). Sorgu 2.000 DOI'lik parçalarla önbelleğe yazıldığından yeniden başlatma
      en çok bir parçayı tekrarlatır; ilerleme `jobs/<id>/meta.json` içinde yüzdeyle görünür.
+   - Sitede **açık bağlantı** (açık sekme ya da süren dosya yüklemesi) varsa güncelleme en çok 1 saat ertelenir:
+     web yeniden başlayınca yüklenen dosyalar kaybolur (2026-12-18'de 5 CSV'nin 3'ü böyle gitti). İlk erteleme
+     `run/update.wait`'e yazılır; 1 saat dolunca bağlantı olsa da güncellenir. Elle yeniden başlatmadan önce
+     `partner-bul-ctl sessions` ile bakın (0 olmalı). Açık bırakılmış bir sekme de sayılır.
    - Geçmiş: `logs/update.log`. Sunucudaki kodda elle değişiklik varsa güncelleme durur.
 4. Doğrulama: `partner-bul-ctl status` (sürüm, sağlık, kuyruk) ve sitenin kendisi.
 
@@ -48,7 +52,8 @@ partner-bul-ctl status                 # web, işçi, sağlık, kuyruk, çalış
 partner-bul-ctl restart [web|worker]   # işçi SIGTERM ile durur; süren iş yarıda kalmış sayılmaz
 partner-bul-ctl stop worker            # elle durdurma; bekçi bu bileşeni başlatmaz
 partner-bul-ctl start worker           # elle durdurma işaretini kaldırır
-partner-bul-ctl update [--now]         # GitHub'dan güncelle (açık erişim sorgusu sürerken ertelenir)
+partner-bul-ctl update [--now]         # GitHub'dan güncelle (açık erişim sorgusu ya da açık oturum varken ertelenir)
+partner-bul-ctl sessions               # siteye açık bağlantı sayısı (yeniden başlatmadan önce)
 ```
 
 ## Sıfırdan kurulum

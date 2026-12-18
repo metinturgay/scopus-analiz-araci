@@ -65,7 +65,7 @@ st.set_page_config(page_title=APP_TITLE, layout="wide", page_icon="🌍")
 @st.cache_data(show_spinner=False, max_entries=4)
 def analyse(keys: tuple[tuple[str, int, str], ...], _files):
     """keys yalnız önbellek anahtarıdır (ad, boyut, yükleme kimliği); dosya içeriği hiç kopyalanmaz."""
-    frames, problems = [], []
+    frames, problems, per_file = [], [], {}
     for f in _files:
         try:
             df = read_scopus_csv(f)
@@ -77,6 +77,7 @@ def analyse(keys: tuple[tuple[str, int, str], ...], _files):
                                      "*Correspondence address* alanını işaretleyin."))
             continue
         frames.append(df)
+        per_file[f.file_id] = len(df)
     papers, dropped = combine_exports(frames)
     contacts = extract_contacts(papers) if len(papers) else extract_contacts(pd.DataFrame())
     stats = {
@@ -84,8 +85,25 @@ def analyse(keys: tuple[tuple[str, int, str], ...], _files):
         "duplicates": dropped,
         "papers_with_email": int(paper_key(contacts, title="Makale Başlığı").nunique()) if len(contacts) else 0,
         "missing_author_cols": [c for c in ("Authors", "Author full names", "Authors with affiliations") if c not in papers.columns],
+        "per_file": per_file,  # yükleme kimliği -> makale satırı (okunamayan dosya yok)
     }
     return contacts, stats, problems, papers
+
+
+FILES_NOTE = ("Yukarıdaki kutuda görünüp bu listede olmayan dosya sunucuya ulaşmamıştır (ör. yükleme yarıda "
+              "kesildi ya da site yeniden başladı): kutudan çarpıyla silip yeniden yükleyin.")
+
+
+def file_table(files, per_file: dict | None = None) -> pd.DataFrame:
+    """Sunucuya gerçekten ulaşan dosyalar; analizden sonra dosya başına makale sayısıyla."""
+    rows = []
+    for f in files:
+        row = {"Dosya": f.name, "Boyut (MB)": round(f.size / 1e6, 1)}
+        if per_file is not None:
+            n = per_file.get(f.file_id)
+            row["Makale"] = _fmt(n) if n is not None else "okunamadı"
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def add_twinning():
@@ -213,6 +231,7 @@ def render_server_job(data, f: dict) -> None:
         n_doi = int(papers["DOI"].notna().sum()) if "DOI" in papers.columns else 0
         hours = n_doi * 0.55 / 2.5 / 3600  # ~%55 açık erişim, saniyede ~2,5 makale
         with st.form("server_job_form", border=False):
+            st.caption(f"Gönderilecek dosyalar ({len(data['files'])}): " + ", ".join(u.name for u in data["files"]))
             email = st.text_input("Sonucun gönderileceği e-posta", placeholder=f"ad.soyad@{ALLOWED_DOMAIN}")
             fulltext = st.checkbox(
                 "Tam metinden diğer yazarları da ara (3. sekmedeki işlem)", value=True,
@@ -235,13 +254,16 @@ def render_server_job(data, f: dict) -> None:
                     st.rerun()
 
 
-def render_analyse(data, f: dict) -> None:
+def render_analyse(data, f: dict, pending: bool = False) -> None:
     if not data:
-        st.info("Başlamak için en az bir Scopus CSV dosyası yükleyin.")
+        if not pending:  # dosya var ama analiz edilmedi: "Analiz et" düğmesi yukarıda
+            st.info("Başlamak için en az bir Scopus CSV dosyası yükleyin.")
         return
     contacts, stats = data["contacts"], data["stats"]
-    if data["n_files"] > 1:
-        st.caption(f"{data['n_files']} dosya birlikte analiz edildi (toplam {_fmt(round(data['total_mb']))} MB).")
+    with st.expander(f"Analiz edilen dosyalar ({data['n_files']}, toplam {_fmt(round(data['total_mb']))} MB)",
+                     expanded=data["n_files"] > 1):
+        st.dataframe(file_table(data["files"], stats.get("per_file", {})), hide_index=True)
+        st.caption(FILES_NOTE)
     for name, message in data["problems"]:
         st.error(f"{name}: {message}")
     if stats["missing_author_cols"]:
@@ -558,7 +580,7 @@ def render_fulltext(data, f: dict) -> None:
     render_excel_completion(f, expanded=no_data)
     if no_data:
         st.info("Tarayıcıda okumak için önce **2. CSV'yi yükle ve analiz et** sekmesinde Scopus dosyalarını "
-                "yükleyin.")
+                "yükleyip **Analiz et**'e basın.")
         return
     papers, contacts = data["papers"], data["contacts"]
     if "DOI" not in papers.columns:
@@ -838,16 +860,29 @@ with tab_analyse:
         st.markdown(LOGIN_STEP + EXPORT_STEPS)
     data = None
     if uploaded:
+        # Dosyalar yüklenirken analiz yapılmaz: kullanıcı hepsi bitince "Analiz et"e basar. Böylece her yeni
+        # dosyada tüm dosyalar baştan işlenmez ve analiz edilen/gönderilen dosyalar kullanıcının gözü önündedir.
         files_key = tuple((f.name, f.size, f.file_id) for f in uploaded)
-        with st.spinner("Dosyalar işleniyor…"):
-            contacts, stats, problems, papers = analyse(files_key, uploaded)
-        data = {"key": files_key, "contacts": contacts, "stats": stats, "problems": problems, "papers": papers,
-                "total_mb": sum(f.size for f in uploaded) / 1e6, "n_files": len(uploaded), "files": uploaded}
+        analysed = st.session_state.get("analysed_key")
+        if analysed != files_key:
+            st.markdown(f"**Sunucuya ulaşan dosyalar ({len(uploaded)})**")
+            st.dataframe(file_table(uploaded), hide_index=True)
+            st.caption("Tüm dosyaların yüklenmesi bitince **Analiz et**'e basın. " + FILES_NOTE)
+            if analysed:
+                st.warning("Dosyalar değişti: önceki analiz geçersiz. Yeniden analiz edin.")
+            if st.button("Analiz et", type="primary", key="analyse_files"):
+                st.session_state["analysed_key"] = files_key
+                st.rerun()  # yukarıdaki liste ve uyarı ekrandan kalksın
+        if analysed == files_key:
+            with st.spinner("Dosyalar işleniyor…"):
+                contacts, stats, problems, papers = analyse(files_key, uploaded)
+            data = {"key": files_key, "contacts": contacts, "stats": stats, "problems": problems, "papers": papers,
+                    "total_mb": sum(f.size for f in uploaded) / 1e6, "n_files": len(uploaded), "files": uploaded}
 
 filters = sidebar_filters(data)
 
 with tab_analyse:
-    render_analyse(data, filters)
+    render_analyse(data, filters, pending=bool(uploaded))
 
 with tab_fulltext:
     render_fulltext(data, filters)
