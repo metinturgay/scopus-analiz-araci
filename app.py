@@ -1,6 +1,8 @@
 import io
+import threading
+import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from itertools import zip_longest
 
@@ -172,6 +174,17 @@ def build_people(contacts: pd.DataFrame, f: dict) -> pd.DataFrame:
     return sort_people(filtered.drop(columns=["EID"]))
 
 
+@st.cache_data(show_spinner=False, max_entries=6)
+def cached_people(key, _contacts: pd.DataFrame, mode: str, selected: tuple, one_row: bool, keep: bool) -> pd.DataFrame:
+    """build_people sonucu; key, _contacts'ın içeriğini temsil eder (veri değişmedikçe yeniden hesaplanmaz)."""
+    return build_people(_contacts, {"mode": mode, "selected": set(selected), "one_row": one_row,
+                                    "keep_corr_only": keep})
+
+
+def people_for(key, contacts: pd.DataFrame, f: dict) -> pd.DataFrame:
+    return cached_people(key, contacts, f["mode"], tuple(sorted(f["selected"])), f["one_row"], f["keep_corr_only"])
+
+
 def render_people(people: pd.DataFrame, file_name: str, key: str) -> None:
     column_config = {}
     if "Scopus Profili" in people.columns:
@@ -179,7 +192,7 @@ def render_people(people: pd.DataFrame, file_name: str, key: str) -> None:
     st.dataframe(people, hide_index=True, column_config=column_config, height=520)
     st.download_button(
         label="Excel listesini indir",
-        data=to_excel(people),
+        data=lambda: to_excel(people),  # Excel yalnız tıklanınca üretilir
         file_name=file_name,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
@@ -226,7 +239,7 @@ def render_analyse(data, f: dict) -> None:
         st.warning("Yüklenen dosyalarda e-posta adresi bulunamadı.")
         return
 
-    people = build_people(contacts, f)
+    people = people_for(("scopus", data["key"]), contacts, f)
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Makale", _fmt(stats["papers"]))
     m2.metric("E-postası olan makale", _fmt(stats["papers_with_email"]))
@@ -280,24 +293,94 @@ def _interleave_by_host(dois: list[str], oa: dict) -> list[str]:
     return ordered
 
 
-def _run_batch(todo: list[str], state: dict) -> None:
+JOB_WORKERS = 8           # siteler arasında paralel; aynı siteye yine tek istek (PoliteFetcher)
+REFRESH_SECONDS = 20      # okuma sürerken liste bu aralıkla yenilenir
+HEARTBEAT_SECONDS = 90    # sayfa bu kadar süre yoklamazsa (sekme kapandı) iş kendiliğinden durur
+
+
+def _job_active(job) -> bool:
+    return bool(job) and not job["stop"].is_set() and not all(f.done() for f in job["futures"])
+
+
+def _stop_job(state: dict) -> None:
+    job = state.get("job")
+    if job:
+        job["stop"].set()
+        for fut in job["futures"]:
+            fut.cancel()
+
+
+def _start_job(dois: list[str], state: dict) -> None:
+    """Okumayı arka planda başlatır; sonuçlar bitikçe state["results"]'a yazılır."""
+    _stop_job(state)
     oa, results = state["oa"], state["results"]
     fetcher = state.get("fetcher")
-    if not isinstance(fetcher, PoliteFetcher):  # ilk tur ya da kod yeniden yüklendi
+    if not isinstance(fetcher, PoliteFetcher):  # ilk iş ya da kod yeniden yüklendi
         fetcher = state["fetcher"] = PoliteFetcher(min_interval=1.0)
-    bar = st.progress(0.0, text="Başlıyor…")
-    counter = {ST_OK: 0, ST_BLOCKED: 0}
-    pool = ThreadPoolExecutor(max_workers=8)
-    try:
-        futures = {pool.submit(process_paper, d, oa.get(d), fetcher): d for d in todo}
-        for done, fut in enumerate(as_completed(futures), 1):
-            res = fut.result()
-            results[res["doi"]] = res
-            counter[res["status"]] = counter.get(res["status"], 0) + 1
-            bar.progress(done / len(todo), text=f"{done}/{len(todo)} makale · okunan {counter[ST_OK]} · "
-                                                f"tarayıcıya kalan {counter[ST_BLOCKED]}")
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    now = time.monotonic()
+    job = {"dois": list(dois), "stop": threading.Event(), "seen": now, "started": now, "refreshed": now,
+           "final_shown": False}
+
+    def work(doi: str) -> None:
+        if job["stop"].is_set():
+            return
+        if time.monotonic() - job["seen"] > HEARTBEAT_SECONDS:
+            job["stop"].set()
+            return
+        res = process_paper(doi, oa.get(doi), fetcher)
+        results[res["doi"]] = res
+
+    pool = ThreadPoolExecutor(max_workers=JOB_WORKERS, thread_name_prefix="tam-metin")
+    job["futures"] = [pool.submit(work, d) for d in job["dois"]]
+    pool.shutdown(wait=False)  # iş parçacıkları kuyruk bitince kendiliğinden kapanır
+    state["job"] = job
+
+
+def _duration(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 60} dk {seconds % 60:02d} sn" if seconds >= 60 else f"{seconds} sn"
+
+
+def _job_monitor(state: dict) -> None:
+    """İlerleme çubuğu; okuma sürerken 2 sn'de bir kendini, 20 sn'de bir tüm sayfayı yeniler."""
+    job = state.get("job")
+    if not job:
+        return
+
+    @st.fragment(run_every=2 if _job_active(job) else None)
+    def monitor():
+        job = state.get("job")
+        if not job:
+            return
+        job["seen"] = time.monotonic()
+        total = len(job["dois"])
+        snap = dict(state["results"])
+        done = sum(1 for d in job["dois"] if d in snap)  # iptal edilenler sayılmaz
+        ok = sum(1 for d in job["dois"] if snap.get(d, {}).get("status") == ST_OK)
+        blocked = sum(1 for d in job["dois"] if snap.get(d, {}).get("status") == ST_BLOCKED)
+        text = f"{_fmt(done)}/{_fmt(total)} makale · okunan {_fmt(ok)} · tarayıcıya kalan {_fmt(blocked)}"
+        if _job_active(job):
+            elapsed = time.monotonic() - job["started"]
+            if done >= 5:
+                text += f" · kalan süre ~{_duration((total - done) * elapsed / done)}"
+            st.progress(done / total, text=text)
+            st.caption("Bulunan e-postalar aşağıdaki listeye her 20 saniyede bir eklenir. Sayfayı açık tutun; "
+                       "sekmeyi kapatırsanız okuma bir süre sonra durur, okunanlar kaybolmaz.")
+            if st.button("Durdur", key="stop_job"):
+                _stop_job(state)
+                st.rerun()
+            if time.monotonic() - job["refreshed"] > REFRESH_SECONDS:
+                job["refreshed"] = time.monotonic()
+                st.rerun()
+        else:
+            if not job["final_shown"]:  # bitti: listeyi son kez güncelle
+                job["final_shown"] = True
+                job["ended"] = time.monotonic()
+                st.rerun()
+            verb = "durduruldu" if job["stop"].is_set() and done < total else "tamamlandı"
+            st.success(f"Okuma {verb} ({_duration(job.get('ended', time.monotonic()) - job['started'])}): {text}.")
+
+    monitor()
 
 
 def _handle_uploaded_pdfs(pdfs, papers: pd.DataFrame, state: dict) -> None:
@@ -336,6 +419,7 @@ def render_fulltext(data, f: dict) -> None:
 
     state = st.session_state.setdefault("fulltext", {})
     if state.get("key") != data["key"]:  # dosyalar değişti: baştan
+        _stop_job(state)
         state.clear()
         state.update(key=data["key"], oa=None, results={})
 
@@ -351,7 +435,8 @@ def render_fulltext(data, f: dict) -> None:
             st.rerun()
         return
 
-    oa, results = state["oa"], state["results"]
+    oa = state["oa"]
+    results = dict(state["results"])  # arka plan işi yazarken sabit bir kopya üzerinden çalış
     n_oa = sum(1 for d in dois if d in oa and oa[d]["is_oa"])
     n_closed = sum(1 for d in dois if d in oa and not oa[d]["is_oa"])
     c1, c2, c3 = st.columns(3)
@@ -360,19 +445,17 @@ def render_fulltext(data, f: dict) -> None:
     c3.metric("OpenAlex'te bulunamadı", _fmt(len(dois) - n_oa - n_closed))
 
     st.subheader("2 · Otomatik okuma")
+    running = _job_active(state.get("job"))
     pending = [d for d in dois if d in oa and oa[d]["is_oa"] and d not in results]
     read = sum(1 for r in results.values() if r["status"] == ST_OK)
     st.write(f"Okunan: **{_fmt(read)}** · sırada: **{_fmt(len(pending))}**")
-    if pending:
-        limit = st.number_input("Bu turda kaç makale okunsun?", min_value=1, max_value=len(pending),
-                                value=min(300, len(pending)), step=50,
-                                help="Sayfa açık kaldığı sürece okuma sürer. Büyük listeleri birkaç turda okuyabilirsiniz; "
-                                     "okunanlar tekrar okunmaz.")
-        st.caption(f"Tahmini süre: {max(1, round(limit / 4 / 60))} dk civarı (siteler arasında paralel, "
-                   "her siteye saniyede en fazla bir istek).")
-        if st.button(f"{_fmt(int(limit))} makaleyi oku", type="primary"):
-            _run_batch(_interleave_by_host(pending, oa)[: int(limit)], state)
+    if pending and not running:
+        st.caption(f"Tahmini süre: yaklaşık {max(1, round(len(pending) / 60))} dk. Okuma arka planda sürer; "
+                   "bulunanlar listeye parça parça eklenir, istediğiniz an durdurabilirsiniz.")
+        if st.button(f"Okumayı başlat ({_fmt(len(pending))} makale)", type="primary", key="start_job"):
+            _start_job(_interleave_by_host(pending, oa), state)
             st.rerun()
+    _job_monitor(state)
 
     st.subheader("3 · Tarayıcınızla tamamlayın")
     blocked = [r for r in results.values() if r["status"] == ST_BLOCKED]
@@ -388,12 +471,13 @@ def render_fulltext(data, f: dict) -> None:
                  "kaydedin ve aşağıya yükleyin (birden çok PDF'i aynı anda seçebilirsiniz).")
         st.caption("Nedenler: " + ", ".join(f"{k} ({v})" for k, v in table["Neden"].value_counts().items()))
         retry = [r["doi"] for r in blocked if reason_kind(r["note"]) in RETRYABLE]
-        if retry and st.button(f"Geçici hatalı {len(retry)} makaleyi yeniden dene",
-                               help="Bağlantı hatası, zaman aşımı, sunucu hatası ya da okunamayan PDF. "
-                                    "Bot doğrulaması ve erişim reddi yeniden denenmez."):
+        if retry and not running and st.button(
+                f"Geçici hatalı {len(retry)} makaleyi yeniden dene",
+                help="Bağlantı hatası, zaman aşımı, sunucu hatası ya da okunamayan PDF. "
+                     "Bot doğrulaması ve erişim reddi yeniden denenmez.", key="retry_job"):
             for d in retry:
-                results.pop(d, None)
-            _run_batch(retry, state)
+                state["results"].pop(d, None)
+            _start_job(retry, state)
             st.rerun()
         st.dataframe(table, hide_index=True, height=300, column_config={
             "Aç": st.column_config.LinkColumn("Aç", display_text="Makaleyi aç", width="small"),
@@ -412,6 +496,7 @@ def render_fulltext(data, f: dict) -> None:
             st.warning(f"{name}: {why}")
 
     st.subheader("Sonuç")
+    results = dict(state["results"])  # yüklenen PDF'ler ve arka planda yeni bitenler dahil
     extra = fulltext_contacts(papers, results, contacts)
     if extra.empty:
         st.info("Henüz tam metinden yeni e-posta bulunmadı.")
@@ -427,7 +512,8 @@ def render_fulltext(data, f: dict) -> None:
     if f["mode"] == MODE_SELECT and not f["selected"]:
         st.info("Kenar çubuğundan en az bir ülke seçin.")
         return
-    people = build_people(combined, f)
+    signature = tuple(zip(extra["E-posta"], extra["DOI"]))
+    people = people_for(("fulltext", data["key"], only_new, signature), combined, f)
     if people.empty:
         st.warning("Seçilen ölçütlere uyan kişi bulunamadı.")
         return

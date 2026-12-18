@@ -112,6 +112,16 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
   açılmıyordu (2026-12-18'de yaşandı).
 - Sonuçlar `st.session_state["fulltext"]` içinde DOI başına tutulur; dosyalar değişince sıfırlanır.
   İndirilen dosyalar diske yazılmaz.
+- **Okuma arka plan işidir** (2026-12-18): "Okumayı başlat" sıradaki tüm makaleleri bir iş havuzuna verir,
+  sonuçlar bitikçe `results`'a yazılır. İlerleme bir `st.fragment(run_every=2)` ile güncellenir; liste
+  20 sn'de bir ve iş bitince tüm sayfa yeniden çalışarak güncellenir. "Durdur" sıradakileri iptal eder;
+  o an inen (en çok 8) makale yine biter ve sonucu kaydedilir. Sayfa 90 sn yoklamazsa (sekme kapandı)
+  iş kendiliğinden durur. Kullanıcı tur sayısı girmez.
+- Buna bağlı Streamlit dersleri: etiketi değişen düğmeye sabit `key` verilir (yoksa "Okumayı başlat (52)"
+  tıklanırken sayı 49'a düşünce tıklama kaybolur). Kişi listesi `cached_people` ile önbellekte, Excel
+  `download_button(data=lambda: ...)` ile yalnız tıklanınca üretilir; 5.000 kişilik listede tekilleştirme
+  ~4 sn, Excel ~1,3 sn sürdüğü için her yenilemede yeniden yapılmaları sayfayı kilitlerdi.
+  Bu yüzden `streamlit>=1.54`.
 - Ölçüm (Ali Hoca dosyası, 2026-12-18): 151 DOI'nin 83'ü açık erişim; 39'u otomatik okundu, 44'ü tarayıcıya
   kaldı (bot doğrulaması 16, 403 15, robots.txt 7, bağlantı 4…); Scopus'taki ~129 e-postaya 26 yeni eklendi,
   19'u yazara bağlandı. Kazanç yayıncıya göre çok değişir (MDPI ve bazı küçük dergiler yüksek; Springer,
