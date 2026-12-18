@@ -77,6 +77,51 @@ def test_rejects_files_that_are_not_result_excels():
             pass
 
 
+def _with_uploaded_pdf(wb):
+    real = completion.read_uploaded_pdf
+    completion.read_uploaded_pdf = lambda data: ("10.1000/abc.3", [("kim.lee@snu.ac.kr", "")], "")
+    try:
+        doi, result, _ = completion.match_pdf(b"%PDF", wb)
+    finally:
+        completion.read_uploaded_pdf = real
+    return {doi: result}
+
+
+def test_row_format_comes_from_the_excel_not_the_sidebar():
+    """Excel 'her e-posta tek satır' biçimindeyken kenar çubuğu tersine çevrilmiş olsa da makale bilgisi dolu gelir."""
+    wb = completion.read_workbook(_server_excel())            # sunucu işi one_row=True ile üretildi
+    assert completion.ONE_ROW_COLUMN in wb["people"].columns
+    data, stats = completion.complete(wb, _with_uploaded_pdf(wb), dict(ts.FILTERS, one_row=False))
+    assert stats["added_rows"] == 1
+    book = openpyxl.load_workbook(io.BytesIO(data))
+    header = [c.value for c in book["Kişiler"][1]]
+    rows = [dict(zip(header, r)) for r in book["Kişiler"].iter_rows(min_row=2, values_only=True)]
+    row = next(r for r in rows if r["E-posta"] == "kim.lee@snu.ac.kr")
+    assert row["Son Makale DOI"] == "10.1000/abc.3" and row["Son Makale Başlığı"] == "Blocked paper"
+    assert row[completion.ONE_ROW_COLUMN] == 1 and str(row["Son Makale Yılı"]) == "2022"
+
+
+def test_pair_format_excel_keeps_paper_columns():
+    """Tersi: makale-e-posta çifti biçimindeki Excel, kenar çubuğu 'tek satır' olsa da o biçimde tamamlanır."""
+    root = ts._new_root()
+    try:
+        meta = ts._job(root, filters=dict(ts.FILTERS, one_row=False))
+        outbox = ts.Outbox()
+        worker.process(root / meta["id"], fetcher=ts.FakeFetcher(), lookup=lambda dois, **k: ts.OA,
+                       sender=outbox, cache=None)
+        excel = next(outbox[0].iter_attachments()).get_content()
+    finally:
+        shutil.rmtree(root)
+    wb = completion.read_workbook(excel)
+    assert completion.ONE_ROW_COLUMN not in wb["people"].columns
+    data, _ = completion.complete(wb, _with_uploaded_pdf(wb), dict(ts.FILTERS, one_row=True))
+    book = openpyxl.load_workbook(io.BytesIO(data))
+    header = [c.value for c in book["Kişiler"][1]]
+    rows = [dict(zip(header, r)) for r in book["Kişiler"].iter_rows(min_row=2, values_only=True)]
+    row = next(r for r in rows if r["E-posta"] == "kim.lee@snu.ac.kr")
+    assert row["DOI"] == "10.1000/abc.3" and row["Makale Başlığı"] == "Blocked paper" and str(row["Yıl"]) == "2022"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

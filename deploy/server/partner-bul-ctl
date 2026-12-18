@@ -2,12 +2,14 @@
 # Uluslararası Partner Bulucu (kurum sunucusu) denetimi.
 #   partner-bul-ctl start|stop|restart|status [web|worker]   (bileşen verilmezse ikisi de)
 #   partner-bul-ctl update [--now]   GitHub'dan (main) çeker; değişiklik varsa paketleri ve betikleri
-#                            günceller, ikisini de yeniden başlatır. Süren iş kaldığı yerden devam eder.
+#                            günceller, çalışan bileşenleri yeniden başlatır (elle durdurulmuş olan
+#                            durdurulmuş kalır). Süren iş kaldığı yerden devam eder.
 #                            Bir iş açık erişim sorgusundaysa güncelleme sorgu bitene kadar ertelenir
 #                            (--now ile beklemeden yapılır).
 # web: Streamlit (127.0.0.1:8501, yol /partner-bul; dışarıya OpenLiteSpeed vekil bağlamıyla açılır)
 # worker: e-postayla teslim edilen işleri yürüten işçi (worker.py)
-# "stop" elle durdurma işareti bırakır; bekçi bu bileşene dokunmaz. "start" işareti kaldırır.
+# "stop" elle durdurma işareti bırakır; bekçi ve update bu bileşene dokunmaz. "start" işareti kaldırır.
+# Posta ayarı ~/partner-bul/smtp.conf'tadır (mailer.py); gönderen adresi de oradan gelir.
 set -euo pipefail
 ROOT="$HOME/partner-bul"
 APP="$ROOT/app"
@@ -18,7 +20,6 @@ PORT=8501
 BASE=partner-bul
 export PARTNER_JOBS_DIR="$ROOT/jobs"
 export PARTNER_CACHE="$ROOT/cache/fulltext.sqlite"  # ortak tam metin önbelleği (2 yıl saklama, cache.py)
-export PARTNER_MAIL_FROM="noreply@ardek.selcuk.edu.tr"
 export PYTHONUNBUFFERED=1
 mkdir -p "$RUN" "$LOGS" "$PARTNER_JOBS_DIR"
 
@@ -89,11 +90,20 @@ update() {
   done
   echo "[$(date -u '+%F %T') UTC] ${old:0:7} -> ${new:0:7} $(git log -1 --format=%s)" >>"$LOGS/update.log"
   echo "güncellendi: ${old:0:7} -> ${new:0:7}"
-  exec "$ROOT/bin/partner-bul-ctl" restart  # yeni betikle yeniden başlat
+  exec "$ROOT/bin/partner-bul-ctl" restart-running  # yeni betikle; elle durdurulanı başlatmadan
+}
+
+restart_running() {  # update sonrası: yalnız elle durdurulmamış bileşenler yeniden başlar
+  local c
+  for c in web worker; do
+    if [[ -f $RUN/$c.stopped ]]; then echo "$c elle durdurulmuş; başlatılmadı"; continue; fi
+    stop_one "$c"; start_one "$c"
+  done
 }
 
 cmd=${1:-status}
 if [[ $cmd == update ]]; then update "${2:-}"; exit $?; fi
+if [[ $cmd == restart-running ]]; then restart_running; exit $?; fi
 parts=${2:-"web worker"}
 for c in $parts; do
   case $cmd in

@@ -13,10 +13,12 @@ import logging
 import os
 import shutil
 import signal
+import smtplib
 import sys
+import threading
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from email.parser import BytesParser
 from email.policy import default as default_policy
@@ -42,6 +44,28 @@ WORKERS = 8               # siteler arasında paralel; aynı siteye tek istek (P
 CHECKPOINT_SECONDS = 60
 MAX_ATTEMPTS = 3
 POLL_SECONDS = 10
+STOP_GRACE = 7  # SIGTERM'den sonra en geç bu kadar saniyede çık (partner-bul-ctl 10 sn sonra kill -9 yapar)
+
+
+class Stopping(BaseException):
+    """SIGTERM ile durdurma. BaseException: işi "başarısız" sayan genel `except Exception`a takılmaz."""
+
+
+_stop = threading.Event()
+_meta_lock = threading.Lock()  # meta.json'a ana akış ve zorunlu çıkış zamanlayıcısı aynı anda yazmasın
+_stop_timer: threading.Timer | None = None
+_released = False
+_exit = os._exit  # testlerde değiştirilir
+
+
+def _meta(job_dir: Path, **changes) -> dict:
+    with _meta_lock:
+        return update_meta(job_dir, **changes)
+
+
+def check_stop() -> None:
+    if _stop.is_set():
+        raise Stopping()
 
 
 def _fmt(n) -> str:
@@ -75,6 +99,7 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
     if oa is None:
         progress(f"Açık erişim sorgusu ({_fmt(len(dois))} DOI)")
         def oa_progress(done, total, label):
+            check_stop()  # OpenAlex partileri arasında: biten 2.000'lik parçalar önbellekte kalır
             pct = 100 * done // max(1, total)
             progress(f"Açık erişim sorgusu: {_fmt(done)}/{_fmt(total)} DOI (%{pct}, {label})")
         oa = cached_lookup(dois, lookup, cache, progress=oa_progress)
@@ -88,17 +113,27 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
         if not todo:
             return
         last = time.monotonic()
-        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            futures = [pool.submit(process_paper, d, oa.get(d), fetcher) for d in todo]
-            for done, fut in enumerate(as_completed(futures), 1):
-                res = fut.result()
-                results[res["doi"]] = res
-                if cache is not None:
-                    cache.put_result(res)
-                if time.monotonic() - last > CHECKPOINT_SECONDS or done == len(futures):
+        pool = ThreadPoolExecutor(max_workers=WORKERS)
+        futures = [pool.submit(process_paper, d, oa.get(d), fetcher) for d in todo]
+        pending, done = set(futures), 0
+        try:
+            while pending:
+                finished, pending = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    res = fut.result()
+                    results[res["doi"]] = res
+                    if cache is not None:
+                        cache.put_result(res)
+                    done += 1
+                if _stop.is_set():  # durdurma: bitenler kaydedilir, sıradakiler iptal, inenler beklenmez
+                    write_json(job_dir / "results.json", results)
+                    raise Stopping()
+                if finished and (time.monotonic() - last > CHECKPOINT_SECONDS or not pending):
                     write_json(job_dir / "results.json", results)
                     progress(f"{label}: {_fmt(done)}/{_fmt(len(futures))}")
                     last = time.monotonic()
+        finally:
+            pool.shutdown(wait=not _stop.is_set(), cancel_futures=True)
 
     pending = [d for d in dois if d in oa and oa[d]["is_oa"] and d not in results]
     run(prioritize(pending, oa, paper_scores(papers, normalize_doi)), "Tam metin")
@@ -106,6 +141,8 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
              and not r.get("retried")]
     for d in retry:  # geçici hatalar bir kez daha denenir
         results.pop(d)
+    if retry and hasattr(fetcher, "reset_give_up"):  # ilk turdaki geçici hatalar siteyi bıraktırmış olabilir
+        fetcher.reset_give_up()
     run(retry, "Yeniden deneme")
     for d in retry:
         results[d]["retried"] = True
@@ -147,7 +184,9 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env")
     started = time.monotonic()
     meta = read_json(job_dir / "meta.json")
     f = dict(meta["filters"], selected=set(meta["filters"]["selected"]))
-    progress = lambda text: update_meta(job_dir, progress=text)  # noqa: E731
+    def progress(text: str) -> None:
+        check_stop()
+        _meta(job_dir, progress=text)
 
     progress("CSV dosyaları okunuyor")
     papers, dropped, problems = _read_inputs(job_dir)
@@ -230,32 +269,71 @@ def _failure_mail(meta: dict, reason: str):
 _current_job: Path | None = None
 
 
+def _release_job_locked() -> None:
+    """Süren işi "yeniden başlatılacak" yapar ve denemesini geri verir (elle durdurma yarıda kalma sayılmaz).
+    _meta_lock tutulurken çağrılır; bir kez çalışır."""
+    global _released
+    if _released or _current_job is None or not (_current_job / "meta.json").exists():
+        return
+    meta = read_json(_current_job / "meta.json", {})
+    update_meta(_current_job, attempts=max(0, meta.get("attempts", 1) - 1), progress="Yeniden başlatılacak")
+    _released = True
+
+
+def _force_exit() -> None:
+    """Ana akış STOP_GRACE içinde bir denetim noktasına varamadıysa (ör. Excel üretimi): meta kilidi alınıp
+    iş güvenle bırakılır ve çıkılır. Kilit ana akışın yarım yazmasını bekler, yarışma olmaz."""
+    got = _meta_lock.acquire(timeout=2)
+    try:
+        _release_job_locked()
+    finally:
+        if got:
+            _meta_lock.release()
+    log.info("işçi durduruldu (zorunlu)")
+    logging.shutdown()
+    _exit(0)
+
+
 def _on_sigterm(signum, frame):  # noqa: ARG001
-    """Elle durdurma (güncelleme vb.) yarıda kalma sayılmaz; iş yeniden başlayınca kaldığı yerden sürer."""
-    if _current_job is not None and (_current_job / "meta.json").exists():
-        meta = read_json(_current_job / "meta.json", {})
-        update_meta(_current_job, attempts=max(0, meta.get("attempts", 1) - 1), progress="Yeniden başlatılacak")
-    log.info("işçi durduruldu")
-    os._exit(0)
+    """Sinyal işleyicisi yalnız bayrak kaldırır, dosyaya yazmaz: iş ana akışta bir denetim noktasında güvenle
+    bırakılır. Ana akış takılırsa STOP_GRACE sn sonra _force_exit devreye girer."""
+    global _stop_timer
+    if _stop.is_set():
+        return
+    _stop.set()
+    _stop_timer = threading.Timer(STOP_GRACE, _force_exit)
+    _stop_timer.daemon = True
+    _stop_timer.start()
 
 
 def process(job_dir: Path, fetcher=None, lookup=lookup_open_access, sender=send, cache="env") -> str:
     """Bir işi baştan sona yürütür; klasörü siler. Dönüş: 'done' ya da 'failed'."""
-    global _current_job
-    _current_job = job_dir
+    global _current_job, _released
+    _current_job, _released = job_dir, False
     meta = read_json(job_dir / "meta.json")
     attempts = meta.get("attempts", 0) + 1
-    meta = update_meta(job_dir, status="running", attempts=attempts,
-                       started=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    meta = _meta(job_dir, status="running", attempts=attempts,
+                 started=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     try:
         if attempts > MAX_ATTEMPTS:
             raise RuntimeError("iş birkaç kez yarıda kaldı (büyük olasılıkla bellek yetmedi)")
         data, subject, body = run_job(job_dir, fetcher, lookup, cache)
         name = f"uluslararasi_partnerler_{meta['created'][:10]}.xlsx"
         msg = build_message(meta["email"], subject, body, (name, data))
-        outcome = "done" if deliver(job_dir.parent, meta["id"], msg, sender) else "held"
+        check_stop()  # gönderimden önce son denetim: yarım gönderim olmasın
+        sent = deliver(job_dir.parent, meta["id"], msg, sender)
+        outcome = "done" if sent != "held" else "held"
         log.info("iş %s tamamlandı (%d KB), posta %s", meta["id"], len(data) // 1024,
-                 "gönderildi" if outcome == "done" else "giden kutusunda bekliyor")
+                 {"sent": "gönderildi", "held": "giden kutusunda bekliyor",
+                  "too_big": "boyut sınırı yüzünden gönderilemedi (kullanıcıya bilgi verildi)"}[sent])
+    except Stopping:  # elle durdurma: iş klasörü kalır, yeniden başlayınca kaldığı yerden sürer
+        with _meta_lock:
+            _release_job_locked()
+        if _stop_timer is not None:
+            _stop_timer.cancel()
+        log.info("iş %s durduruldu; yeniden başlayınca sürecek", meta["id"])
+        _current_job = None
+        return "stopped"
     except Exception as exc:  # noqa: BLE001 - her hata kullanıcıya bildirilir
         log.error("iş %s başarısız: %s\n%s", meta["id"], exc, traceback.format_exc())
         reason = str(exc) if isinstance(exc, RuntimeError) else f"beklenmeyen hata ({type(exc).__name__})"
@@ -272,12 +350,43 @@ OUTBOX_MAX_AGE = 7 * 86400
 _last_outbox_try = 0.0
 
 
-def deliver(root: Path, name: str, msg, sender=send) -> bool:
-    """Postayı gönderir; olmazsa giden kutusuna yazar ki sonuç kaybolmasın. Gönderildiyse True."""
+def _too_big(exc: Exception) -> bool:
+    """Posta sunucusunun kalıcı boyut reddi (552; ya da boyuttan söz eden 5xx). Yeniden denemek boşunadır."""
+    code = getattr(exc, "smtp_code", None)
+    if not isinstance(exc, (smtplib.SMTPDataError, smtplib.SMTPSenderRefused)) or not isinstance(code, int):
+        return False
+    text = getattr(exc, "smtp_error", b"")
+    text = (text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)).lower()
+    return code == 552 or (500 <= code < 600 and any(k in text for k in ("size", "too large", "too big", "5.3.4")))
+
+
+def _size_notice(msg):
+    """Eki sunucuya sığmayan sonuç için kullanıcıya kısa, eksiz bilgi postası."""
+    size = len(msg.as_bytes()) / 1e6
+    body = ("Merhaba,\n\nUluslararası Partner Bulucu'ya gönderdiğiniz analiz tamamlandı, ancak sonuç dosyası "
+            f"(e-postayla birlikte yaklaşık {size:.1f} MB) posta sunucusunun boyut sınırını aştığı için "
+            "gönderilemedi ve sunucudan silindi.\n\nDaha az CSV dosyasıyla ya da kenar çubuğunda ülke seçimi "
+            "yaparak analizi yeniden gönderebilirsiniz. Daha önce okunan makaleler önbellekte olduğu için yeniden "
+            "gönderim çok daha kısa sürer.\n\nBu ileti otomatik gönderilmiştir; yanıtlamayın.")
+    return build_message(msg["To"], "Uluslararası Partner Bulucu: sonuç dosyası gönderilemedi", body)
+
+
+def deliver(root: Path, name: str, msg, sender=send, notify: bool = True) -> str:
+    """Postayı gönderir. Dönüş: "sent"; "held" (geçici sorun, giden kutusuna yazıldı ki sonuç kaybolmasın);
+    "too_big" (kalıcı boyut reddi: saklanmaz; notify ise kullanıcıya eksiz bilgi postası denenir).
+
+    Bilgi postası notify=False ile gönderilir: o da 552 alırsa (ör. alıcının kutusu dolu) yeniden bilgi
+    postası denenmez, yoksa sonsuz özyineleme olurdu."""
     try:
         sender(msg)
-        return True
+        return "sent"
     except Exception as exc:  # noqa: BLE001
+        if _too_big(exc):
+            log.error("posta %s boyut sınırı yüzünden reddedildi (%s)%s", name, getattr(exc, "smtp_code", "?"),
+                      "; kullanıcıya bilgi gönderiliyor" if notify else "; bilgi postası da gönderilemedi")
+            if notify:
+                deliver(root, name + "-boyut", _size_notice(msg), sender, notify=False)
+            return "too_big"
         box = root / OUTBOX
         box.mkdir(mode=0o700, exist_ok=True)
         path = box / f"{name}.eml"
@@ -285,7 +394,7 @@ def deliver(root: Path, name: str, msg, sender=send) -> bool:
         os.chmod(path, 0o600)
         why = "SMTP hesabı tanımlı değil" if isinstance(exc, MailNotConfigured) else f"{type(exc).__name__}: {exc}"
         log.warning("posta %s gönderilemedi (%s); giden kutusunda bekliyor", name, why)
-        return False
+        return "held"
 
 
 def flush_outbox(root: Path, sender=send, force: bool = False) -> int:
@@ -305,6 +414,12 @@ def flush_outbox(root: Path, sender=send, force: bool = False) -> int:
         try:
             sender(msg)
         except Exception as exc:  # noqa: BLE001
+            if _too_big(exc):  # kalıcı: 7 gün boyunca denemek yerine bırak ve kullanıcıya bildir
+                path.unlink()
+                log.error("bekleyen posta %s boyut sınırı yüzünden reddedildi; silindi, kullanıcıya bilgi "
+                          "gönderiliyor", path.stem)
+                deliver(root, path.stem + "-boyut", _size_notice(msg), sender, notify=False)
+                continue
             log.warning("posta %s hâlâ gönderilemiyor: %s", path.stem, type(exc).__name__)
             break  # sunucu yoksa ötekileri de deneme
         path.unlink()
@@ -342,13 +457,21 @@ def main(argv=None) -> int:
         _clean_staging(root)
         flush_outbox(root)
         active = [m for m in list_jobs(root) if m["status"] in ACTIVE]
+        if _stop.is_set():
+            break
         if not active:
             if args.once:
                 return 0
-            time.sleep(POLL_SECONDS)
+            _stop.wait(POLL_SECONDS)
             continue
         job = sorted(active, key=lambda m: (m["status"] != "running", m["created"]))[0]  # yarım kalan önce
-        process(root / job["id"])
+        if process(root / job["id"]) == "stopped":
+            break
+    if _stop_timer is not None:
+        _stop_timer.cancel()
+    log.info("işçi durduruldu")
+    logging.shutdown()
+    _exit(0)  # indirmesi süren iş parçacıkları beklenmez (en çok 45 sn sürebilirdi)
 
 
 if __name__ == "__main__":

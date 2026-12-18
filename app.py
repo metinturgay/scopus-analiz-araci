@@ -308,14 +308,19 @@ def _shared_cache():
     return open_cache()
 
 
-def _start_job(dois: list[str], state: dict) -> None:
-    """Okumayı arka planda başlatır; sonuçlar bitikçe state["results"]'a yazılır."""
+def _start_job(dois: list[str], state: dict, retry: bool = False) -> None:
+    """Okumayı arka planda başlatır; sonuçlar bitikçe state["results"]'a yazılır.
+
+    retry: geçici hatalı makalelerin yeniden denemesi. İlk turda geçici hata/429 yüzünden erken bırakma
+    sınırına ulaşan siteler yeniden denemede anında atlanmasın diye sayaçlar sıfırlanır."""
     _stop_job(state)
     oa, results = state["oa"], state["results"]
     cache = _shared_cache()
     fetcher = state.get("fetcher")
     if not isinstance(fetcher, PoliteFetcher):  # ilk iş ya da kod yeniden yüklendi
         fetcher = state["fetcher"] = PoliteFetcher(min_interval=1.0)
+    elif retry:
+        fetcher.reset_give_up()
     now = time.monotonic()
     job = {"dois": list(dois), "stop": threading.Event(), "seen": now, "started": now, "refreshed": now,
            "final_shown": False}
@@ -453,7 +458,8 @@ def render_excel_completion(f: dict, expanded: bool) -> None:
             "açıp PDF olarak kaydedin, sonra Excel'i ve PDF'leri buraya yükleyin. Yeni adresler **Kişiler** "
             "sayfasına eklenir, tamamlanan makaleler listeden düşer. Excel ve PDF'ler yalnız bu işlem için "
             "okunur, saklanmaz.")
-        st.caption(f"Yeni satırlara kenar çubuğundaki ülke ve liste ayarları uygulanır: {_filters_caption(f)}.")
+        st.caption(f"Yeni satırlara kenar çubuğundaki ülke süzgeci uygulanır ({_filters_caption(f)}); satır "
+                   "biçimi yüklenen Excel'den alınır.")
         book = st.file_uploader("Sonuç Excel'i (.xlsx)", type=["xlsx"], key="fill_excel")
         if not book:
             return
@@ -488,8 +494,7 @@ def render_excel_completion(f: dict, expanded: bool) -> None:
                 st.warning(f"{name}: {why}")
         if not state["results"]:
             return
-        out_key = (tuple(sorted(state["results"])), f["mode"], tuple(sorted(f["selected"])), f["one_row"],
-                   f["keep_corr_only"])
+        out_key = (tuple(sorted(state["results"])), f["mode"], tuple(sorted(f["selected"])), f["keep_corr_only"])
         if state.get("out_key") != out_key:  # Excel yalnız PDF'ler ya da ayarlar değişince yeniden üretilir
             with st.spinner("Excel hazırlanıyor…"):
                 state["out"] = complete(wb, state["results"], f)
@@ -503,8 +508,7 @@ def render_excel_completion(f: dict, expanded: bool) -> None:
 
 
 def _filters_caption(f: dict) -> str:
-    where = {MODE_SELECT: "seçilen ülkeler", MODE_NO_TR: "Türkiye hariç"}.get(f["mode"], "tüm dünya")
-    return where + ("; her e-posta tek satır" if f["one_row"] else "; her makale-e-posta çifti ayrı satır")
+    return {MODE_SELECT: "seçilen ülkeler", MODE_NO_TR: "Türkiye hariç"}.get(f["mode"], "tüm dünya")
 
 
 def render_fulltext(data, f: dict) -> None:
@@ -592,7 +596,7 @@ def render_fulltext(data, f: dict) -> None:
                      "Bot doğrulaması ve erişim reddi yeniden denenmez.", key="retry_job"):
             for d in retry:
                 state["results"].pop(d, None)
-            _start_job(retry, state)
+            _start_job(retry, state, retry=True)
             st.rerun()
         st.dataframe(table, hide_index=True, height=300, column_config={
             "Aç": st.column_config.LinkColumn("Aç", display_text="Makaleyi aç", width="small"),

@@ -62,6 +62,19 @@ MAX_CRAWL_DELAY = 30  # robots.txt bundan uzun bekleme isterse o site hiç okunm
 GIVE_UP_AFTER = 30
 GIVE_UP_SUCCESS = 0.10
 SKIPPED_REASON = "site çoğunlukla engelliyor, denenmedi"
+ROBOTS_REASON = "robots.txt izin vermiyor"  # bellek içi kural: give_up sayacına girmez
+MAX_REDIRECTS = 5
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Yönlendirmeyi urllib izlemesin: PoliteFetcher her adımda hedef sitenin kurallarını kendisi uygular."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # HTTPError (30x) olarak döner
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
 PMC_ID_RE = re.compile(r"\bPMC(\d{1,10})\b")
 _NCBI_HOSTS = ("ncbi.nlm.nih.gov", "europepmc.org")  # PDF/sayfa bağlantıları robots.txt ile kapalı
 
@@ -154,8 +167,9 @@ def _oa_info(work: dict) -> dict:
     }
 
 
-def pmc_ids_for(dois, get_json=_get_json, batch: int = 200, pause: float = NCBI_INTERVAL, progress=None) -> dict[str, str]:
-    """DOI -> PMCID (NCBI ID dönüştürücü; 200 DOI tek istek)."""
+def pmc_ids_for(dois, get_json=_get_json, batch: int = 200, pause: float = NCBI_INTERVAL, progress=None,
+                failed: set | None = None) -> dict[str, str]:
+    """DOI -> PMCID (NCBI ID dönüştürücü; 200 DOI tek istek). İsteği başarısız olan DOI'ler `failed`'a eklenir."""
     out: dict[str, str] = {}
     dois = list(dois)
     for i in range(0, len(dois), batch):
@@ -164,6 +178,8 @@ def pmc_ids_for(dois, get_json=_get_json, batch: int = 200, pause: float = NCBI_
             data = get_json(f"{NCBI_IDCONV}?{urllib.parse.urlencode(q)}")
         except Exception:  # noqa: BLE001
             data = {}
+            if failed is not None:
+                failed.update(dois[i:i + batch])
         for rec in data.get("records", []):
             doi, pmcid = normalize_doi(rec.get("doi") or rec.get("requested-id")), rec.get("pmcid") or ""
             if doi and pmcid.startswith("PMC"):
@@ -215,10 +231,13 @@ def fetch_pmc_emails(pmcids, get_bytes=_get_bytes, batch: int = 25, pause: float
 
 
 def lookup_open_access(dois, get_json=_get_json, batch: int = 50, pause: float = 0.15,
-                       progress=None, get_bytes=_get_bytes, pmc: bool = True) -> dict[str, dict]:
+                       progress=None, get_bytes=_get_bytes, pmc: bool = True,
+                       failed: set | None = None) -> dict[str, dict]:
     """DOI listesi için OpenAlex bilgisi, ardından PMC'deki makalelerin e-postaları (toplu, resmî API).
 
-    progress(done, total, label). Ne OpenAlex'te ne PMC'de olan DOI sözlükte yer almaz."""
+    progress(done, total, label). Ne OpenAlex'te ne PMC'de olan DOI sözlükte yer almaz. `failed` verilirse
+    isteği başarısız olan (OpenAlex ya da NCBI ID dönüştürücü) DOI'ler ona eklenir: bunlar "bulunamadı"
+    sayılmamalı (önbellek bunları negatif kaydetmez)."""
     clean = sorted({d for d in (normalize_doi(x) for x in dois) if d and "," not in d and "|" not in d})
     out: dict[str, dict] = {}
     for i in range(0, len(clean), batch):
@@ -229,6 +248,8 @@ def lookup_open_access(dois, get_json=_get_json, batch: int = 50, pause: float =
             data = get_json(f"{OPENALEX}?{urllib.parse.urlencode(q)}")
         except Exception:  # noqa: BLE001 - bir parti başarısızsa diğerleri sürer
             data = {"results": []}
+            if failed is not None:
+                failed.update(part)
         for work in data.get("results", []):
             doi = normalize_doi(work.get("doi"))
             if doi:
@@ -241,7 +262,8 @@ def lookup_open_access(dois, get_json=_get_json, batch: int = 50, pause: float =
         return out
 
     step = (lambda label: (lambda d, t: progress(d, t, label))) if progress else (lambda label: None)
-    for doi, pmcid in pmc_ids_for(clean, get_json, progress=step("PubMed Central kimlikleri")).items():
+    for doi, pmcid in pmc_ids_for(clean, get_json, progress=step("PubMed Central kimlikleri"),
+                                  failed=failed).items():
         info = out.setdefault(doi, {"is_oa": True, "oa_status": "", "license": "", "pdf_urls": [],
                                     "landing": "", "pmcid": ""})
         info["pmcid"] = pmcid
@@ -263,11 +285,18 @@ class Fetched:
     reason: str = ""
 
 
+def _location(url: str, headers) -> str:
+    loc = headers.get("Location") if headers is not None else None
+    return urllib.parse.urljoin(url, loc) if loc else ""
+
+
 class PoliteFetcher:
     """Aynı siteye aynı anda tek istek, istekler arasında en az `min_interval` saniye.
 
     robots.txt'ye uyar; 403/429, bot doğrulama sayfası ya da beklenmeyen içerik "engellendi" sayılır
-    ve yeniden denenmez.
+    ve yeniden denenmez. Yönlendirmeler (ör. doi.org -> yayıncı, en çok MAX_REDIRECTS adım) tek tek izlenir:
+    her adımın sitesine kendi robots.txt'si, Crawl-delay'i, kilidi ve erken bırakma durumu uygulanır;
+    deneme/başarı sayısı yönlendiren siteye değil, son ulaşılan siteye yazılır.
     """
 
     def __init__(self, min_interval: float = 1.0, timeout: int = 20, max_bytes: int = 30_000_000,
@@ -277,7 +306,7 @@ class PoliteFetcher:
         self.timeout = timeout
         self.total_timeout = total_timeout
         self.max_bytes = max_bytes
-        self._open = opener or urllib.request.urlopen
+        self._open = opener or _NO_REDIRECT_OPENER.open
         self.check_robots = check_robots
         self._locks: dict[str, threading.Lock] = {}
         self._last: dict[str, float] = {}
@@ -291,11 +320,15 @@ class PoliteFetcher:
         with self._guard:
             return self._locks.setdefault(host, threading.Lock())
 
-    def _raw(self, url: str, accept: str) -> tuple[int, bytes]:
+    def _raw(self, url: str, accept: str) -> tuple[int, bytes, str]:
+        """Tek istek, yönlendirme izlenmez. Dönüş: (durum, gövde, yönlendirme adresi)."""
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": accept})
         deadline = time.monotonic() + self.total_timeout
         try:
             with self._open(req, timeout=self.timeout) as r:
+                status = getattr(r, "status", 200)
+                if status in _REDIRECT_CODES:
+                    return status, b"", _location(url, getattr(r, "headers", None))
                 chunks, size = [], 0
                 while size <= self.max_bytes:
                     chunk = r.read(256_000)
@@ -305,9 +338,9 @@ class PoliteFetcher:
                     size += len(chunk)
                     if time.monotonic() > deadline:  # çok yavaş akan sunucu
                         raise TimeoutError("toplam süre aşıldı")
-                return getattr(r, "status", 200), b"".join(chunks)
+                return status, b"".join(chunks), ""
         except urllib.error.HTTPError as e:
-            return e.code, b""
+            return e.code, b"", _location(url, e.headers) if e.code in _REDIRECT_CODES else ""
 
     def _wait(self, host: str) -> None:
         gap = max(self.min_interval, self._delay.get(host, 0))
@@ -324,7 +357,12 @@ class PoliteFetcher:
             rp = None
             try:
                 self._wait(host)
-                status, body = self._raw(f"{parts.scheme}://{host}/robots.txt", "text/plain")
+                robots_url = f"{parts.scheme}://{host}/robots.txt"
+                for _ in range(MAX_REDIRECTS + 1):  # robots.txt'nin kendi yönlendirmesi izlenir (http->https gibi)
+                    status, body, moved = self._raw(robots_url, "text/plain")
+                    if not moved:
+                        break
+                    robots_url = moved
                 if status == 200 and body:
                     rp = urllib.robotparser.RobotFileParser()
                     rp.parse(body.decode("utf-8", "replace").splitlines())
@@ -339,45 +377,65 @@ class PoliteFetcher:
         rp = self._robots[host]
         return rp is None or rp.can_fetch(USER_AGENT, url)
 
-    def given_up(self, host: str) -> bool:
+    def _given_up_locked(self, host: str) -> bool:  # self._guard tutulurken çağrılır
         tries, ok = self._tries.get(host, (0, 0))
         return bool(self.give_up_after) and tries >= self.give_up_after and ok < self.give_up_success * tries
 
+    def given_up(self, host: str) -> bool:
+        with self._guard:
+            return self._given_up_locked(host)
+
     def given_up_hosts(self) -> dict[str, tuple[int, int]]:
         """Bırakılan siteler: {site: (deneme, başarı)}."""
-        return {h: tuple(t) for h, t in self._tries.items() if self.given_up(h)}
+        with self._guard:
+            return {h: tuple(t) for h, t in self._tries.items() if self._given_up_locked(h)}
+
+    def reset_give_up(self) -> None:
+        """Erken bırakma sayaçlarını sıfırlar (yeniden deneme turu için). robots.txt bilgisi ve siteler arası
+        bekleme süreleri korunur: kibarlık kuralları sıfırlanmaz."""
+        with self._guard:
+            self._tries.clear()
 
     def get(self, url: str, kind: str) -> Fetched:
-        """kind: 'pdf', 'xml' ya da 'html'."""
-        host = urllib.parse.urlsplit(url).netloc.lower()
-        if not host:
-            return Fetched(False, reason="geçersiz bağlantı")
+        """kind: 'pdf', 'xml' ya da 'html'. Yönlendirmeler adım adım izlenir."""
+        for _ in range(MAX_REDIRECTS + 1):
+            parts = urllib.parse.urlsplit(url)
+            host = parts.netloc.lower()
+            if parts.scheme not in ("http", "https") or not host:
+                return Fetched(False, reason="geçersiz bağlantı")
+            got = self._get(url, kind, host)
+            if isinstance(got, str):  # yönlendirme: sıradaki adımın sitesine geç
+                url = got
+                continue
+            if got.reason != SKIPPED_REASON and not got.reason.startswith(ROBOTS_REASON):
+                with self._guard:  # son ulaşılan site adına sayılır
+                    t = self._tries.setdefault(host, [0, 0])
+                    t[0] += 1
+                    t[1] += int(got.ok)
+            return got
+        return Fetched(False, reason=f"çok fazla yönlendirme (>{MAX_REDIRECTS})")
+
+    def _get(self, url: str, kind: str, host: str) -> Fetched | str:
+        """Tek adım. Yönlendirmede sıradaki adresi (str) döndürür."""
+        accept = {"pdf": "application/pdf", "xml": "application/xml", "html": "text/html"}[kind]
         if self.given_up(host):
             return Fetched(False, reason=SKIPPED_REASON)
-        got = self._get(url, kind, host)
-        if got.reason != SKIPPED_REASON:
-            with self._guard:
-                t = self._tries.setdefault(host, [0, 0])
-                t[0] += 1
-                t[1] += int(got.ok)
-        return got
-
-    def _get(self, url: str, kind: str, host: str) -> Fetched:
-        accept = {"pdf": "application/pdf", "xml": "application/xml", "html": "text/html"}[kind]
         with self._lock_for(host):
             if self.given_up(host):  # sırada beklerken site bırakılmış olabilir
                 return Fetched(False, reason=SKIPPED_REASON)
             try:
                 if not self._allowed(url, host):
-                    return Fetched(False, reason="robots.txt izin vermiyor")
+                    return Fetched(False, reason=ROBOTS_REASON)
                 if self._delay.get(host, 0) > MAX_CRAWL_DELAY:
-                    return Fetched(False, reason="robots.txt izin vermiyor (çok uzun bekleme istiyor)")
+                    return Fetched(False, reason=f"{ROBOTS_REASON} (çok uzun bekleme istiyor)")
                 self._wait(host)
-                status, data = self._raw(url, accept)
+                status, data, moved = self._raw(url, accept)
             except TimeoutError:
                 return Fetched(False, reason="zaman aşımı")
             except Exception as exc:  # noqa: BLE001
                 return Fetched(False, reason=f"bağlantı hatası ({type(exc).__name__})")
+        if status in _REDIRECT_CODES:
+            return moved or Fetched(False, reason=f"HTTP {status} (yönlendirme adresi yok)")
         if status != 200:
             return Fetched(False, reason=f"HTTP {status}")
         if len(data) > self.max_bytes:

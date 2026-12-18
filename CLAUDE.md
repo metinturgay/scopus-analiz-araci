@@ -36,7 +36,7 @@ Kaynak, kullanıcının kendi kurum hesabıyla Scopus'tan indirdiği CSV dışa 
 | `cache.py` | Ortak tam metin önbelleği (SQLite; yalnız kurum sunucusunda, aşağıda "Ortak önbellek"). |
 | `deploy/server/` | Sunucu betikleri (`partner-bul-ctl`, `partner-bul-watchdog`) ve kurulum/yayın kılavuzu (`README.md`). |
 | `tools/elsevier_api_test.py` | Elsevier API anahtarı erişim testi (aşağıda). |
-| `tests/test_*.py` | Uydurma verilerle birim testleri (parser, query, fulltext, server, cache, completion, api_tool); ağ kullanmaz. |
+| `tests/test_*.py` | Uydurma verilerle birim testleri (parser, query, fulltext, server, cache, completion, app, ctl, api_tool); ağ kullanmaz. `test_ctl` gerçek denetimi yalnız Linux'ta yapar (bash + setsid; Windows'ta atlanır). |
 | `.streamlit/config.toml` | Dosya başına yükleme sınırı (`maxUploadSize = 500` MB). |
 
 ## Çalışma mantığı (2. sekme)
@@ -123,6 +123,9 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
 - **Kibarlık kuralları (değiştirmeyin):** aynı siteye aynı anda tek istek ve en az 1 sn ara (robots.txt
   `Crawl-delay` daha uzunsa o; 30 sn'yi aşarsa site okunmaz — arXiv 15 sn ister), robots.txt'ye
   uyulur, 403/429 ve bot doğrulama sayfası (PDF yerine HTML) "engellendi" sayılır ve **aşılmaya çalışılmaz**.
+  **Yönlendirmeler** (ör. doi.org → yayıncı) urllib'e bırakılmaz, en çok 5 adım tek tek izlenir: her
+  adımın sitesine kendi robots.txt'si, Crawl-delay'i, kilidi, 1 sn arası ve erken bırakma durumu uygulanır
+  (önceden hepsi doi.org adına işliyordu). robots.txt'nin kendi yönlendirmesi (http→https) de izlenir.
   Kullanıcının tarayıcısı otomatik sürülmez; tamamlama elle açma + PDF yükleme ile yapılır. Abonelikli
   makaleler kurum lisansı gereği toplu indirilmez (kurumun IP aralığı engellenebilir).
 - **Erken bırakma (2026-12-18, kullanıcı kararı):** bir sitede ilk 30 denemenin %10'undan azı başarılıysa
@@ -133,12 +136,19 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
   yapıp yine bırakır (bilinçli: site açılmışsa fark edilir; maliyeti küçük). Başarı sayımı makalenin
   sonucuna göre değil, indirme yanıtına göredir: HTML dönen ama makale sayfası olmayan yanıt da başarısızdır.
   Site makaleleri sırayla dağıtıldığından bir sitenin 30 denemeye ulaşması birkaç dakika sürer.
+  Sayaç yönlendiren siteye değil **son ulaşılan siteye** yazılır (engelleyen bir yayıncı yüzünden tüm doi.org
+  bağlantıları bırakılmaz). robots.txt reddi sayılmaz (bellek içi kural; sayılsaydı neden "denenmedi"ye döner
+  ve 30 günlük önbellekten düşerdi). Sayaç okumaları kilit altındadır. Geçici hata yeniden denemesinde
+  (3. sekme düğmesi ve işçinin "Yeniden deneme" turu) sayaçlar `reset_give_up()` ile sıfırlanır; robots.txt
+  bilgisi ve bekleme süreleri korunur.
 - **Elle tamamlama (2026-12-18):** okunamayan makaleler (sekmede ve Excel'in "Okunamayan Makaleler"
   sayfasında) e-postası bilinmeyen yazar sayısına göre sıralıdır (`E-postasız Yazar`); Excel'de bağlantılar
   tıklanır. Sunucu Excel'i gizli `_yazarlar` sayfasında bu makalelerin yazar listelerini taşır; 3. sekmedeki
   "E-postayla gelen Excel'i tamamla" bölümü Excel + PDF'lerle, CSV yüklemeden yeni adresleri yazarlara bağlayıp
-  güncel Excel verir (`completion.py`; listede olan adres eklenmez, yeni satırlara kenar çubuğu ayarları
-  uygulanır). Ek 20 MB'ı aşarsa önce `_yazarlar` çıkarılır.
+  güncel Excel verir (`completion.py`; listede olan adres eklenmez, yeni satırlara kenar çubuğunun ülke
+  süzgeci uygulanır). **Satır biçimi** (her e-posta tek satır mı) kenar çubuğundan değil Excel'den okunur
+  (`Makale Sayısı` sütunu varsa tek satır); yoksa biçimler uyuşmadığında yeni satırların makale bilgisi
+  sessizce boş kalıyordu. Ek 20 MB'ı aşarsa önce `_yazarlar` çıkarılır.
 - Paralellik siteler arasındadır (8 iş parçacığı, makaleler `_interleave_by_host` ile siteler arasında
   dağıtılır). Tek indirme 45 sn'yi aşarsa kesilir. Geçici hatalar ("bağlantı hatası", "zaman aşımı",
   "sunucu hatası", "PDF okunamadı") düğmeyle yeniden denenir; erişim reddi ve bot doğrulaması denenmez.
@@ -201,13 +211,22 @@ tarayıcı kapansa da `worker.py` işi yürütür, tam Excel (Kişiler, Ülke Ö
   Hesap bilgisi yalnız sunucuda `~/partner-bul/smtp.conf` (izin 600; örnek `smtp.conf.ornek`); depoya ve
   koda girmez, Claude yazmaz. Gönderilemeyen sonuç `jobs/.giden/*.eml`'de bekler, 5 dakikada bir yeniden
   denenir, 7 gün sonra silinir. Alıcı yalnız `@selcuk.edu.tr` (ve alt alan adları) — liste kişisel veri.
-  Ek sınırı 20 MB.
+  Ek sınırı 20 MB. Posta sunucusu postayı **boyut yüzünden kalıcı olarak reddederse** (552, ya da boyuttan söz
+  eden 5xx) giden kutusunda 7 gün denenmez: hata günlüğe yazılır, kullanıcıya eksiz kısa bir bilgi postası
+  gider (`deliver` → "too_big"). Bilgi postası `notify=False` ile gider: o da 552 alırsa (ör. alıcının kutusu
+  dolu) bir daha denenmez (önceden sonsuz özyineleme olurdu). Gönderen adresi `smtp.conf`'tan gelir (eski `PARTNER_MAIL_FROM` kaldırıldı).
 - Kuyruk kuralları (`jobs.py`): toplam 20, adres başına 3 etkin iş. İşçi tektir (flock), işler sırayla;
   tam metin sonuçları dakikada bir `results.json`'a yazılır, yeniden başlayınca sürer; 3 kez yarıda kalan iş
-  başarısız sayılır (elle durdurma sayılmaz, SIGTERM). İş bitince (başarılı/başarısız) klasör silinir;
+  başarısız sayılır (elle durdurma sayılmaz, SIGTERM). **SIGTERM:** işleyici yalnız bayrak kaldırır (dosyaya
+  yazmaz; önceden meta.json'a doğrudan yazıp ana akışla `.tmp` yarışına girebiliyordu). Ana akış bir denetim
+  noktasında (açık erişim partileri arası, tam metin bekleme döngüsü her 1 sn, ilerleme yazımı, gönderimden
+  önce) bitenleri kaydeder, işin denemesini geri verir ve çıkar; takılırsa 7 sn sonra zamanlayıcı aynı işi
+  meta kilidi altında yapar (`partner-bul-ctl` 10 sn sonra kill -9 yapar). Sunucuda boş kuyrukta gerçek
+  SIGTERM'den 0,1 sn sonra çıktı. İş bitince (başarılı/başarısız) klasör silinir;
   günlüğe e-posta adresi yazılmaz. Geçici hatalar bir kez yeniden denenir.
 - Sunucunun çıkış IP'si kampüs adresidir: tam metin istekleri üniversite adına gider; kibarlık kuralları
   burada daha da önemli.
+- `update` sonunda `restart-running` çalışır: elle durdurulmuş (`run/<bileşen>.stopped`) bileşen başlatılmaz.
 - SSH (ardek4026) yalnız kampüs ağından ya da VPN'den açılır; VPN düşünce "Connection refused" verir.
   Site ve otomatik yayın SSH'a bağlı değildir.
 - **Gerçek iş ölçümleri (2026-12-18, aynı 5 CSV, 48.941 DOI, 11.006'sı açık erişim, 3.227'si PMC'den):**
@@ -235,7 +254,11 @@ yükleyebilir; önbellek olmadan koca dosyalar baştan okunurdu. CSV adına gör
 - Saklanan: DOI başına okuma sonucu (durum, kaynak, makalede basılı yazar e-postaları ve adları, not,
   bağlantı) ve açık erişim bilgisi. Makale metni/PDF saklanmaz. Elle yüklenen PDF'lerin sonucu da saklanır.
 - **Saklama süreleri (KVKK, kullanıcı kararı: en çok 2 yıl):** okunan makale 2 yıl, kalıcı engelli
-  (403, bot doğrulaması, robots.txt) 30 gün, açık erişim bilgisi 90 gün; geçici hatalar hiç saklanmaz.
+  (403, bot doğrulaması, robots.txt) 30 gün, açık erişim bilgisi 90 gün; OpenAlex/PMC'de **bulunamayan DOI**
+  30 gün (negatif kayıt, `oa` tablosunda `{"_missing": true}`); geçici hatalar hiç saklanmaz. Negatif kayıt
+  aynı dosyalar yeniden gelince binlerce dizinsiz DOI'nin yeniden sorulmasını önler; isteği başarısız olan
+  DOI (`lookup_open_access(failed=...)`) bulunamadı sayılmaz ve kaydedilmez. `cached_lookup`un dönüşü
+  değişmedi: bulunamayan DOI sözlükte yer almaz.
   Süresi dolan kayıtlar günde bir silinir (`purge_if_due`). Arayüzde ve sunucu formunda saklama notu var.
 - Web süreci ve işçi aynı dosyayı paylaşır (WAL, her çağrı kendi bağlantısını açıp kapatır; Windows'ta
   kapanmayan bağlantı dosyayı kilitliyordu). Yarıda kalıp sürdürülen işin okudukları da önbelleğe yazılır.
@@ -267,6 +290,8 @@ python tests/test_fulltext.py
 python tests/test_server.py      # Excel'i geri okumak için openpyxl ister (yalnız test)
 python tests/test_cache.py
 python tests/test_completion.py  # openpyxl ister
+python tests/test_app.py         # app.py yalın içe aktarılır (Streamlit sunucusu açılmaz)
+python tests/test_ctl.py         # partner-bul-ctl; asıl test yalnız Linux'ta (sunucuda geçici HOME ile)
 python -m doctest scopus_query.py
 ```
 

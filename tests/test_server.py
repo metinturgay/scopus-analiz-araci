@@ -3,8 +3,11 @@
 import io
 import os
 import shutil
+import smtplib
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -235,6 +238,187 @@ def test_smtp_config_is_parsed_and_protected():
             raise AssertionError("olmayan dosya kabul edildi")
         except MailNotConfigured:
             pass
+    finally:
+        shutil.rmtree(root)
+
+
+def test_retry_round_resets_give_up_counters():
+    """İşçinin yeniden deneme turu, ilk turda geçici hatayla bırakılan siteleri yeniden dener."""
+    class FlakyFetcher(FakeFetcher):
+        resets = 0
+
+        def get(self, url, kind):
+            self.calls.append(url)
+            if "PMC1" in url:
+                return Fetched(True, XML)
+            return Fetched(False, reason="zaman aşımı")
+
+        def reset_give_up(self):
+            self.resets += 1
+
+    root = _new_root()
+    try:
+        meta = _job(root)
+        fetcher = FlakyFetcher()
+        assert worker.process(root / meta["id"], fetcher=fetcher, lookup=lambda dois, **k: OA,
+                              sender=Outbox(), cache=None) == "done"
+        assert fetcher.resets == 1
+        assert fetcher.calls.count("https://pub.example/3.pdf") == 2      # ilk tur + yeniden deneme
+    finally:
+        shutil.rmtree(root)
+
+
+class _ExitRecorder:
+    """worker._exit yerine: testi öldürmeden çağrıldığını kaydeder."""
+    def __init__(self):
+        self.codes = []
+
+    def __call__(self, code):
+        self.codes.append(code)
+
+
+def _stop_test(lookup, fetcher):
+    root = _new_root()
+    real_exit, worker._exit = worker._exit, _ExitRecorder()
+    try:
+        meta = _job(root)
+        job_dir = root / meta["id"]
+        outbox = Outbox()
+        outcome = worker.process(job_dir, fetcher=fetcher, lookup=lookup, sender=outbox, cache=None)
+        after = read_json(job_dir / "meta.json") if job_dir.exists() else None
+        after = after and dict(after, _sent_before=len(outbox), _oa_written=(job_dir / "oa.json").exists())
+        timer = worker._stop_timer
+        worker._stop.clear()
+        again = worker.process(job_dir, fetcher=FakeFetcher(), lookup=lambda dois, **k: OA, sender=outbox, cache=None)
+        return outcome, after, outbox, again, timer, worker._exit.codes
+    finally:
+        worker._stop.clear()
+        worker._exit = real_exit
+        shutil.rmtree(root)
+
+
+def test_sigterm_during_fulltext_stops_safely_and_resumes():
+    class SignalOnFirstPdf(FakeFetcher):
+        def get(self, url, kind):
+            if not self.calls:
+                worker._on_sigterm(None, None)          # işleyici yalnız bayrak kaldırır
+            return super().get(url, kind)
+
+    outcome, after, outbox, again, timer, exits = _stop_test(lambda dois, **k: OA, SignalOnFirstPdf())
+    assert outcome == "stopped" and after is not None and after["_sent_before"] == 0  # klasör duruyor, posta yok
+    assert after["attempts"] == 0 and after["progress"] == "Yeniden başlatılacak"  # yarıda kalma sayılmadı
+    assert timer is not None and not timer.is_alive() and exits == []  # zorunlu çıkış iptal edildi
+    assert again == "done" and len(outbox) == 1                        # yeniden başlayınca bitti, tek posta
+
+
+def test_sigterm_during_open_access_query_stops_before_writing_oa():
+    def lookup(dois, progress=None, **kw):
+        worker._on_sigterm(None, None)
+        progress(1, 3, "OpenAlex")                     # denetim noktası: burada durur
+        return OA
+
+    outcome, after, outbox, again, _, _ = _stop_test(lookup, FakeFetcher())
+    assert outcome == "stopped" and after["attempts"] == 0
+    assert after["_sent_before"] == 0 and not after["_oa_written"]    # posta gitmedi, yarım sorgu yazılmadı
+    assert again == "done" and len(outbox) == 1
+
+
+def test_forced_exit_waits_for_meta_lock_and_releases_job():
+    root = _new_root()
+    real_exit, worker._exit = worker._exit, _ExitRecorder()
+    try:
+        meta = _job(root)
+        job_dir = root / meta["id"]
+        write_json(job_dir / "meta.json", dict(read_json(job_dir / "meta.json"), attempts=2, status="running"))
+        worker._current_job, worker._released = job_dir, False
+        order = []
+
+        def writer():                                   # ana akış meta.json'a yazarken zamanlayıcı gelir
+            with worker._meta_lock:
+                time.sleep(0.3)
+                order.append("ana akış yazdı")
+        th = threading.Thread(target=writer)
+        th.start()
+        time.sleep(0.05)
+        worker._force_exit()
+        order.append("zorunlu çıkış")
+        th.join()
+        assert order == ["ana akış yazdı", "zorunlu çıkış"] and worker._exit.codes == [0]
+        after = read_json(job_dir / "meta.json")
+        assert after["attempts"] == 1 and after["progress"] == "Yeniden başlatılacak"
+        worker._force_exit()                            # ikinci kez denemeyi yeniden düşürmez
+        assert read_json(job_dir / "meta.json")["attempts"] == 1
+    finally:
+        worker._current_job, worker._exit = None, real_exit
+        shutil.rmtree(root)
+
+
+class _SizeLimitedServer(Outbox):
+    """Ekli postayı 552 ile reddeden, eksiz postayı kabul eden posta sunucusu."""
+    def __call__(self, msg):
+        if any(True for _ in msg.iter_attachments()):
+            raise smtplib.SMTPDataError(552, b"5.3.4 Message size exceeds fixed maximum message size")
+        self.append(msg)
+
+
+def test_size_rejection_is_not_retried_and_user_is_told():
+    root = _new_root()
+    try:
+        meta = _job(root)
+        server = _SizeLimitedServer()
+        assert worker.process(root / meta["id"], fetcher=FakeFetcher(), lookup=lambda dois, **k: OA,
+                              sender=server, cache=None) == "done"
+        (notice,) = server
+        assert notice["To"] == "ad.soyad@selcuk.edu.tr" and "gönderilemedi" in notice["Subject"]
+        assert not list(notice.iter_attachments())
+        assert "boyut sınırını" in notice.get_body(("plain",)).get_content()
+        assert not list((root / worker.OUTBOX).glob("*.eml"))          # 7 gün denenmek üzere saklanmadı
+    finally:
+        shutil.rmtree(root)
+
+
+def test_outbox_drops_size_rejected_mail_and_notifies():
+    root = _new_root()
+    try:
+        meta = _job(root)
+        held_msg = build_message("ad.soyad@selcuk.edu.tr", "sonuç", "metin", ("a.xlsx", b"x" * 100))
+        assert worker.deliver(root, meta["id"], held_msg, sender=lambda m: (_ for _ in ()).throw(OSError())) == "held"
+        server = _SizeLimitedServer()
+        assert worker.flush_outbox(root, sender=server, force=True) == 0
+        assert not list((root / worker.OUTBOX).glob("*.eml")) and len(server) == 1
+        assert "gönderilemedi" in server[0]["Subject"]
+    finally:
+        shutil.rmtree(root)
+
+
+def test_only_size_errors_count_as_permanent():
+    assert worker._too_big(smtplib.SMTPDataError(552, b"Requested mail action aborted"))
+    assert worker._too_big(smtplib.SMTPSenderRefused(552, b"message size exceeds", "x@selcuk.edu.tr"))
+    assert worker._too_big(smtplib.SMTPDataError(554, b"5.3.4 Message too big for system"))
+    assert not worker._too_big(smtplib.SMTPDataError(451, b"try again later"))
+    assert not worker._too_big(smtplib.SMTPDataError(554, b"transaction failed"))
+    assert not worker._too_big(OSError("bağlantı yok"))
+
+
+def test_size_notice_rejected_too_does_not_recurse():
+    """Alıcının kutusu doluysa eksiz bilgi postası da 552 alır: tek deneme, özyineleme yok, saklama yok."""
+    root = _new_root()
+    try:
+        tries = []
+
+        def full_mailbox(msg):
+            tries.append(msg["Subject"])
+            raise smtplib.SMTPDataError(552, b"5.2.2 Mailbox full")
+
+        msg = build_message("ad.soyad@selcuk.edu.tr", "sonuç", "metin", ("a.xlsx", b"x" * 100))
+        assert worker.deliver(root, "is-1", msg, sender=full_mailbox) == "too_big"
+        assert tries == ["sonuç", "Uluslararası Partner Bulucu: sonuç dosyası gönderilemedi"]  # asıl + bir bilgi
+        assert not list((root / worker.OUTBOX).glob("*.eml"))
+        held = build_message("ad.soyad@selcuk.edu.tr", "bekleyen", "metin", ("a.xlsx", b"x"))
+        worker.deliver(root, "is-2", held, sender=lambda m: (_ for _ in ()).throw(OSError()))
+        tries.clear()
+        assert worker.flush_outbox(root, sender=full_mailbox, force=True) == 0   # giden kutusu yolunda da
+        assert len(tries) == 2 and not list((root / worker.OUTBOX).glob("*.eml"))
     finally:
         shutil.rmtree(root)
 

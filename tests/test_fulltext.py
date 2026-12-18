@@ -1,5 +1,6 @@
 """fulltext.py testleri: uydurma veriler, ağ yok. Çalıştırma: python tests/test_fulltext.py"""
 import io
+import urllib.error
 import os
 import sys
 
@@ -9,7 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from cache import cacheable  # noqa: E402
 from fulltext import (  # noqa: E402
-    SKIPPED_REASON, reason_kind,
+    MAX_REDIRECTS, ROBOTS_REASON, SKIPPED_REASON, reason_kind,
     fetch_pmc_emails, lookup_open_access, pmc_ids_for, split_pmc_articleset,
     SOURCE_FULLTEXT, SOURCE_PMC, ST_BLOCKED, ST_CLOSED, ST_OK, Fetched, PoliteFetcher, assign_owner, emails_from_jats,
     emails_from_text, find_doi, fulltext_contacts, match_title, normalize_doi, parse_landing_page, process_paper,
@@ -175,9 +176,10 @@ def test_polite_fetcher_honours_crawl_delay():
 
 
 class _Resp(io.BytesIO):
-    def __init__(self, data, status=200):
+    def __init__(self, data, status=200, location=None):
         super().__init__(data)
         self.status = status
+        self.headers = {"Location": location} if location else {}
 
     def __enter__(self):
         return self
@@ -250,6 +252,140 @@ def test_polite_fetcher_gives_up_on_persistently_blocking_site():
     assert reason_kind("PDF: " + SKIPPED_REASON) == "site çoğunlukla engelliyor (denenmedi)"
     assert not cacheable({"doi": "x", "status": ST_BLOCKED, "note": "PDF: " + SKIPPED_REASON})
     assert cacheable({"doi": "x", "status": ST_BLOCKED, "note": "PDF: HTTP 403"})
+
+
+def _site(pages):
+    """Sahte ağ: {url: bytes | ("redirect", hedef) | ("http", kod)}. Yanıt verilen adresleri kaydeder."""
+    calls = []
+
+    def opener(req, timeout):
+        calls.append(req.full_url)
+        page = pages.get(req.full_url, b"")
+        if isinstance(page, tuple) and page[0] == "redirect":
+            return _Resp(b"", status=302, location=page[1])
+        if isinstance(page, tuple):
+            raise urllib.error.HTTPError(req.full_url, page[1], "hata", {}, None)
+        return _Resp(page)
+    return opener, calls
+
+
+def test_doi_redirects_are_judged_by_the_target_site():
+    """doi.org bağlantıları hedef yayıncının kurallarıyla ve adına sayılır: engelleyen yayıncı bırakılınca
+    açık yayıncıya giden doi.org bağlantıları okunmaya devam eder."""
+    pages = {"https://shut.example/robots.txt": b"", "https://open.example/robots.txt": b"User-agent: *\nCrawl-delay: 2\n",
+             "https://doi.org/robots.txt": b""}
+    for i in range(6):
+        pages[f"https://doi.org/10.1/shut{i}"] = ("redirect", f"https://shut.example/{i}.pdf")
+        pages[f"https://shut.example/{i}.pdf"] = ("http", 403)
+        pages[f"https://doi.org/10.1/open{i}"] = ("redirect", f"/x?u=https://open.example/{i}.pdf")
+        pages[f"https://doi.org/x?u=https://open.example/{i}.pdf"] = ("redirect", f"https://open.example/{i}.pdf")
+        pages[f"https://open.example/{i}.pdf"] = b"%PDF-1.7"
+    opener, calls = _site(pages)
+    fetcher = PoliteFetcher(min_interval=0, opener=opener, give_up_after=4, give_up_success=0.25)
+    fetcher._wait = lambda host: None  # Crawl-delay okunur ama testte beklenmez
+    shut = [fetcher.get(f"https://doi.org/10.1/shut{i}", "pdf") for i in range(6)]
+    opened = [fetcher.get(f"https://doi.org/10.1/open{i}", "pdf") for i in range(6)]
+    assert all(r.ok for r in opened)                                   # doi.org bırakılmadı
+    assert [r.reason for r in shut[4:]] == [SKIPPED_REASON] * 2         # yalnız hedef site bırakıldı
+    assert sum(1 for u in calls if u.startswith("https://shut.example/") and u.endswith(".pdf")) == 4
+    assert fetcher.given_up_hosts() == {"shut.example": (4, 0)}
+    assert "doi.org" not in fetcher._tries and fetcher._tries["open.example"] == [6, 6]
+    assert "https://open.example/robots.txt" in calls and fetcher._delay["open.example"] == 2.0
+
+
+def test_redirect_target_robots_and_redirect_limit():
+    pages = {"https://doi.org/robots.txt": b"",
+             "https://closed.example/robots.txt": b"User-agent: *\nDisallow: /\n",
+             "https://doi.org/10.1/a": ("redirect", "https://closed.example/a.pdf"),
+             "https://loop.example/robots.txt": b"",
+             "https://loop.example/a": ("redirect", "https://loop.example/a"),
+             "https://doi.org/10.1/ftp": ("redirect", "ftp://files.example/a.pdf")}
+    opener, calls = _site(pages)
+    fetcher = PoliteFetcher(min_interval=0, opener=opener, give_up_after=2, give_up_success=0.5)
+    got = [fetcher.get("https://doi.org/10.1/a", "pdf") for _ in range(4)]
+    assert [g.reason for g in got] == [ROBOTS_REASON] * 4               # hedefin robots.txt'si uygulandı
+    assert "https://closed.example/a.pdf" not in calls                 # yasak adrese istek gitmedi
+    assert fetcher.given_up_hosts() == {} and fetcher._tries == {}      # robots reddi sayılmaz (önbellekte 30 gün kalır)
+    loop = fetcher.get("https://loop.example/a", "pdf")
+    assert loop.reason == f"çok fazla yönlendirme (>{MAX_REDIRECTS})"
+    assert calls.count("https://loop.example/a") == MAX_REDIRECTS + 1
+    assert fetcher.get("https://doi.org/10.1/ftp", "pdf").reason == "geçersiz bağlantı"
+
+
+def test_robots_txt_redirect_is_followed():
+    """robots.txt'nin kendisi yönlendirilirse (http -> https) izlenir; yoksa kural sessizce kaybolurdu."""
+    pages = {"http://site.example/robots.txt": ("redirect", "https://site.example/robots.txt"),
+             "https://site.example/robots.txt": b"User-agent: *\nDisallow: /private/\n",
+             "http://site.example/private/a.pdf": b"%PDF-1.7", "http://site.example/public/a.pdf": b"%PDF-1.7"}
+    opener, calls = _site(pages)
+    fetcher = PoliteFetcher(min_interval=0, opener=opener)
+    assert fetcher.get("http://site.example/private/a.pdf", "pdf").reason == ROBOTS_REASON
+    assert fetcher.get("http://site.example/public/a.pdf", "pdf").ok
+    assert "http://site.example/private/a.pdf" not in calls
+
+
+def test_given_up_reads_are_thread_safe():
+    """given_up/given_up_hosts sayaçları kilit altında okur; eşzamanlı yazma sırasında hata vermez."""
+    import threading
+    fetcher = PoliteFetcher(min_interval=0, opener=_site({})[0], give_up_after=1)
+    stop = threading.Event()
+
+    def writer():
+        i = 0
+        while not stop.is_set():
+            with fetcher._guard:
+                fetcher._tries[f"h{i % 500}.example"] = [5, 0]
+            i += 1
+    th = threading.Thread(target=writer)
+    th.start()
+    try:
+        for _ in range(2000):
+            fetcher.given_up_hosts()
+            fetcher.given_up("h1.example")
+    finally:
+        stop.set()
+        th.join()
+    assert fetcher.given_up("h1.example")
+
+
+def test_lookup_reports_failed_batches():
+    """Başarısız OpenAlex ya da NCBI ID dönüştürücü partisi `failed`'a yazılır; yanıt gelen ama bulunmayan yazılmaz."""
+    def get_json(url):
+        if "idconv" in url:
+            raise OSError("NCBI yanıt vermedi")
+        if "10.1%2Fbad" in url or "10.1/bad" in url:
+            raise TimeoutError("OpenAlex zaman aşımı")
+        return {"results": [{"doi": "https://doi.org/10.1/good", "open_access": {"is_oa": False}}]}
+
+    failed = set()
+    oa = lookup_open_access(["10.1/good", "10.1/gone", "10.1/bad"], get_json, batch=2, pause=0,
+                            get_bytes=lambda url: b"", failed=failed)
+    assert set(oa) == {"10.1/good"}
+    assert failed == {"10.1/bad", "10.1/gone", "10.1/good"}             # OpenAlex'in "bad" partisi + çöken idconv
+    failed = set()
+    lookup_open_access(["10.1/good", "10.1/gone"], lambda u: {"records": []} if "idconv" in u else
+                       {"results": [{"doi": "https://doi.org/10.1/good", "open_access": {"is_oa": False}}]},
+                       pause=0, get_bytes=lambda url: b"", failed=failed)
+    assert failed == set()                                              # yanıt geldi, "gone" gerçekten yok
+
+
+def test_reset_give_up_keeps_politeness_state():
+    pages = {"https://shut.example/robots.txt": b"User-agent: *\nCrawl-delay: 2\n"}
+    for i in range(4):
+        pages[f"https://shut.example/{i}.pdf"] = ("http", 429)
+    opener, calls = _site(pages)
+    fetcher = PoliteFetcher(min_interval=0, opener=opener, give_up_after=2, give_up_success=0.5)
+    fetcher._wait = lambda host: None
+    for i in range(3):
+        fetcher.get(f"https://shut.example/{i}.pdf", "pdf")
+    assert fetcher.given_up("shut.example")
+    fetcher.reset_give_up()
+    assert not fetcher.given_up("shut.example") and fetcher.given_up_hosts() == {}
+    assert fetcher._delay["shut.example"] == 2.0 and "shut.example" in fetcher._robots   # kibarlık bilgisi kaldı
+    robots_calls = calls.count("https://shut.example/robots.txt")
+    assert fetcher.get("https://shut.example/3.pdf", "pdf").reason == "HTTP 429"         # gerçekten yeniden denendi
+    assert calls.count("https://shut.example/robots.txt") == robots_calls                 # robots yeniden indirilmedi
+
 
 
 if __name__ == "__main__":

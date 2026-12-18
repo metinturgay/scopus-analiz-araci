@@ -11,6 +11,7 @@ from fulltext import SOURCE_UPLOAD, ST_OK, fulltext_contacts, match_title, norma
 from report import AUTHOR_SHEET, BLOCKED_SHEET, PEOPLE_SHEET, build_people, to_excel
 from scopus_parser import NEEDED_COLUMNS, extract_contacts, sort_people
 
+ONE_ROW_COLUMN = "Makale Sayısı"  # yalnız "her e-posta tek satır" biçiminde bulunur
 _NUMERIC = ("Makale Sayısı", "Son Makale Yılı", "Yıl", "E-postasız Yazar")
 
 
@@ -56,8 +57,13 @@ def match_pdf(data: bytes, wb: dict) -> tuple[str, dict | None, str]:
 
 
 def complete(wb: dict, results: dict[str, dict], f: dict) -> tuple[bytes, dict]:
-    """Yüklenen PDF sonuçlarını Excel'e ekler. Dönüş: (yeni Excel, sayılar)."""
+    """Yüklenen PDF sonuçlarını Excel'e ekler. Dönüş: (yeni Excel, sayılar).
+
+    f'den ülke ve eşleşme süzgeci alınır; satır biçimi (her e-posta tek satır mı) kenar çubuğundan değil
+    Excel'in kendisinden okunur, yoksa sütunlar uyuşmaz ve yeni satırların makale bilgisi boş kalır.
+    """
     people, blocked, authors = wb["people"], wb["blocked"], wb["authors"]
+    f = dict(f, one_row=ONE_ROW_COLUMN in people.columns)
     done = {d for d, r in results.items() if r["status"] == ST_OK}
     papers = authors.assign(_doi=authors["DOI"].map(normalize_doi))
     papers = papers[papers["_doi"].isin(done)].drop(columns="_doi")

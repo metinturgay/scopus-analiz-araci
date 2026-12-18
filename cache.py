@@ -8,6 +8,9 @@ Saklama süreleri (KVKK; süre dolan kayıt silinir, en uzun süre 2 yıl):
   okunan makale          2 yıl   e-postalar makalede değişmez
   kalıcı engelli makale  30 gün  site sonradan açılabilir; geçici hatalar (zaman aşımı, 429…) hiç saklanmaz
   açık erişim bilgisi    90 gün  ambargo kalkabilir, yeni açık kopya çıkabilir
+  bulunamayan DOI        30 gün  OpenAlex/PMC'de yok (negatif kayıt): aynı dosyalar yeniden gelince binlerce
+                                 DOI yeniden sorulmaz; yeni dizinlenen makale en geç 30 günde fark edilir.
+                                 İsteği başarısız olan DOI bulunamadı sayılmaz, kaydedilmez.
 """
 from __future__ import annotations
 
@@ -24,6 +27,8 @@ DAY = 86400
 KEEP_OK = 730 * DAY
 KEEP_BLOCKED = 30 * DAY
 KEEP_OA = 90 * DAY
+KEEP_OA_MISSING = 30 * DAY
+MISSING = json.dumps({"_missing": True})  # oa tablosunda negatif kayıt (sabit metin: SQL'de karşılaştırılır)
 PURGE_EVERY = DAY
 _CHUNK = 500  # SQLite parametre sınırının altında
 
@@ -83,7 +88,8 @@ class FulltextCache:
         with self._connect() as con:
             n = con.execute("DELETE FROM result WHERE (status = ? AND saved < ?) OR (status != ? AND saved < ?)",
                             (ST_OK, now - KEEP_OK, ST_OK, now - KEEP_BLOCKED)).rowcount
-            n += con.execute("DELETE FROM oa WHERE saved < ?", (now - KEEP_OA,)).rowcount
+            n += con.execute("DELETE FROM oa WHERE saved < ? OR (data = ? AND saved < ?)",
+                             (now - KEEP_OA, MISSING, now - KEEP_OA_MISSING)).rowcount
             con.execute("INSERT OR REPLACE INTO meta VALUES ('purged', ?)", (now,))
         return n
 
@@ -132,7 +138,9 @@ class FulltextCache:
             pass  # önbellek yazılamazsa okuma yine sürer
 
     # ------------------------------------------------------- açık erişim bilgisi
-    def get_oa(self, dois, now: float | None = None) -> dict[str, dict]:
+    def get_oa(self, dois, now: float | None = None, missing: set | None = None) -> dict[str, dict]:
+        """Bulunan DOI'lerin bilgisi. `missing` verilirse süresi dolmamış negatif kayıtlar ona eklenir
+        (dönüş sözlüğünde yer almazlar)."""
         now = time.time() if now is None else now
         dois = list(dict.fromkeys(d for d in dois if d))
         out: dict[str, dict] = {}
@@ -141,12 +149,19 @@ class FulltextCache:
                 part = dois[i:i + _CHUNK]
                 rows = con.execute(f"SELECT doi, data, saved FROM oa WHERE doi IN ({','.join('?' * len(part))})",
                                    part).fetchall()
-                out.update({doi: json.loads(data) for doi, data, saved in rows if now - saved <= KEEP_OA})
+                for doi, data, saved in rows:
+                    if data == MISSING:
+                        if missing is not None and now - saved <= KEEP_OA_MISSING:
+                            missing.add(doi)
+                    elif now - saved <= KEEP_OA:
+                        out[doi] = json.loads(data)
         return out
 
-    def put_oa(self, oa: dict[str, dict], now: float | None = None) -> None:
+    def put_oa(self, oa: dict[str, dict], now: float | None = None, missing=()) -> None:
+        """oa: bulunanlar. missing: sorulup OpenAlex/PMC'de bulunamayan DOI'ler (negatif kayıt)."""
         now = time.time() if now is None else now
         rows = [(doi, json.dumps(info, ensure_ascii=False), now) for doi, info in oa.items()]
+        rows += [(doi, MISSING, now) for doi in missing if doi and doi not in oa]
         if rows:
             with self._connect() as con:
                 con.executemany("INSERT OR REPLACE INTO oa VALUES (?, ?, ?)", rows)
@@ -155,8 +170,9 @@ class FulltextCache:
         with self._connect() as con:
             ok = con.execute("SELECT COUNT(*) FROM result WHERE status = ?", (ST_OK,)).fetchone()[0]
             blocked = con.execute("SELECT COUNT(*) FROM result WHERE status != ?", (ST_OK,)).fetchone()[0]
-            oa = con.execute("SELECT COUNT(*) FROM oa").fetchone()[0]
-        return {"okunan": ok, "engelli": blocked, "açık erişim bilgisi": oa,
+            oa = con.execute("SELECT COUNT(*) FROM oa WHERE data != ?", (MISSING,)).fetchone()[0]
+            gone = con.execute("SELECT COUNT(*) FROM oa WHERE data = ?", (MISSING,)).fetchone()[0]
+        return {"okunan": ok, "engelli": blocked, "açık erişim bilgisi": oa, "bulunamayan DOI": gone,
                 "dosya_MB": round(self.path.stat().st_size / 1e6, 1)}
 
 
@@ -168,17 +184,22 @@ def open_cache() -> FulltextCache | None:
 def cached_lookup(dois, lookup, cache: FulltextCache | None, progress=None, chunk: int = 2000) -> dict[str, dict]:
     """Açık erişim sorgusu, `chunk` DOI'lik parçalarla. Önbellekte olan DOI yeniden sorgulanmaz; her parça
     biter bitmez önbelleğe yazılır, böylece yarıda kesilen sorgu yeniden başlayınca yalnız kalan parçaları sorar.
+    Bulunamayan DOI'ler de (negatif kayıt, 30 gün) yazılır ve yeniden sorulmaz; dönüş sözlüğünde yer almazlar
+    (lookup_open_access'teki sözleşme). İsteği başarısız olanlar (`failed`) negatif kaydedilmez.
 
     progress(done, total, label): DOI cinsinden genel ilerleme (OpenAlex parçanın ~%80'i, PubMed Central ~%20'si).
     """
     dois = list(dict.fromkeys(dois))
-    known = cache.get_oa(dois) if cache is not None else {}
-    missing = [d for d in dois if d not in known]
+    absent: set = set()
+    known = cache.get_oa(dois, missing=absent) if cache is not None else {}
+    missing = [d for d in dois if d not in known and d not in absent]
+    done = len(known) + len(absent)
     total, out = len(dois), dict(known)
     for i in range(0, len(missing), chunk):
         part = missing[i:i + chunk]
-        base = len(known) + i
-        kwargs = {}
+        base = done + i
+        failed: set = set()
+        kwargs = {"failed": failed} if cache is not None else {}
         if progress:
             def inner(d, t, label, base=base, n=len(part)):
                 share = 0.8 * d / t if label == "OpenAlex" else 0.8 + 0.2 * d / t
@@ -186,7 +207,7 @@ def cached_lookup(dois, lookup, cache: FulltextCache | None, progress=None, chun
             kwargs["progress"] = inner
         fresh = lookup(part, **kwargs)
         if cache is not None:
-            cache.put_oa(fresh)
+            cache.put_oa(fresh, missing=[d for d in part if d not in fresh and d not in failed])
         out.update(fresh)
     if progress:
         progress(total, total, "tamam")

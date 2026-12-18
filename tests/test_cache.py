@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 os.environ["PARTNER_SMTP_CONFIG"] = os.path.join(tempfile.gettempdir(), "partner-test-yok", "smtp.conf")
 
-from cache import KEEP_BLOCKED, KEEP_OA, KEEP_OK, FulltextCache, cached_lookup  # noqa: E402
+from cache import KEEP_BLOCKED, KEEP_OA, KEEP_OA_MISSING, KEEP_OK, FulltextCache, cached_lookup  # noqa: E402
 from fulltext import ST_BLOCKED, ST_OK  # noqa: E402
 
 OK = {"doi": "10.1/ok", "status": ST_OK, "source": "PDF", "emails": [("a@x.org", "Ad, A.")], "note": "", "link": "l"}
@@ -117,6 +117,69 @@ def test_interrupted_lookup_resumes_by_chunk():
         asked.clear()
         oa = cached_lookup(dois, lambda part, **kw: asked.append(list(part)) or {d: {} for d in part}, cache, chunk=2)
         assert asked == [["10.1/2", "10.1/3"], ["10.1/4"]] and len(oa) == 5   # ilk parça yeniden sorulmadı
+    finally:
+        shutil.rmtree(root)
+
+
+def test_missing_dois_are_cached_negatively_but_not_returned():
+    """OpenAlex/PMC'de olmayan DOI ikinci kez sorulmaz; dönüş sözlüğünde yer almaz (eski sözleşme)."""
+    root, cache = _cache()
+    try:
+        asked = []
+
+        def lookup(dois, **kw):
+            asked.append(sorted(dois))
+            return {d: {"is_oa": True} for d in dois if d.endswith("var")}
+
+        dois = ["10.1/var", "10.1/yok1", "10.1/yok2"]
+        first = cached_lookup(dois, lookup, cache)
+        second = cached_lookup(dois, lookup, cache)
+        assert first == second == {"10.1/var": {"is_oa": True}}
+        assert asked == [["10.1/var", "10.1/yok1", "10.1/yok2"]]       # ikinci çağrıda hiç sorulmadı
+        assert cache.get_oa(dois) == {"10.1/var": {"is_oa": True}}      # negatif kayıt bilgi gibi dönmez
+        absent = set()
+        cache.get_oa(dois, missing=absent)
+        assert absent == {"10.1/yok1", "10.1/yok2"}
+        stats = cache.stats()
+        assert stats["açık erişim bilgisi"] == 1 and stats["bulunamayan DOI"] == 2
+    finally:
+        shutil.rmtree(root)
+
+
+def test_failed_requests_are_not_cached_as_missing():
+    """İsteği başarısız olan DOI (ağ hatası) 'bulunamadı' diye 30 gün saklanmaz; sonraki iş yeniden sorar."""
+    root, cache = _cache()
+    try:
+        asked = []
+
+        def flaky(dois, failed=None, **kw):
+            asked.append(sorted(dois))
+            if failed is not None and len(asked) == 1:
+                failed.update(d for d in dois if d.endswith("hata"))
+            return {}
+
+        dois = ["10.1/hata", "10.1/yok"]
+        assert cached_lookup(dois, flaky, cache) == {}
+        assert cached_lookup(dois, flaky, cache) == {}
+        assert asked == [["10.1/hata", "10.1/yok"], ["10.1/hata"]]      # yalnız başarısız olan yeniden soruldu
+    finally:
+        shutil.rmtree(root)
+
+
+def test_missing_records_expire_after_30_days_and_are_purged():
+    root, cache = _cache()
+    try:
+        t0 = time.time()
+        cache.put_oa({"10.1/var": {"is_oa": False}}, now=t0, missing=["10.1/yok"])
+        absent = set()
+        cache.get_oa(["10.1/yok"], now=t0 + KEEP_OA_MISSING - 60, missing=absent)
+        assert absent == {"10.1/yok"}
+        absent.clear()
+        cache.get_oa(["10.1/yok"], now=t0 + KEEP_OA_MISSING + 60, missing=absent)
+        assert absent == set()                                           # 30 gün sonra yeniden sorulur
+        assert cache.purge(now=t0 + KEEP_OA_MISSING + 60) == 1           # yalnız negatif kayıt silindi
+        assert cache.get_oa(["10.1/var"], now=t0 + KEEP_OA_MISSING + 60) == {"10.1/var": {"is_oa": False}}
+        assert cache.purge(now=t0 + KEEP_OA + 60) == 1                   # bulunan bilgi 90 günde
     finally:
         shutil.rmtree(root)
 
