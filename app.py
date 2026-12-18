@@ -34,7 +34,7 @@ from scopus_parser import (
     combine_exports,
     deduplicate,
     extract_contacts,
-    is_turkish,
+    TR_COUNTRY,
     paper_key,
     read_scopus_csv,
     sort_people,
@@ -164,8 +164,9 @@ def build_people(contacts: pd.DataFrame, f: dict) -> pd.DataFrame:
     filtered = contacts
     if not f["keep_corr_only"]:
         filtered = filtered[~filtered["Eşleşme"].isin([MATCH_CORR_ONLY, MATCH_TEXT_ONLY])]
-    if f["mode"] == MODE_NO_TR:
-        filtered = filtered[~filtered.apply(is_turkish, axis=1)] if len(filtered) else filtered
+    if f["mode"] == MODE_NO_TR:  # is_turkish'in vektörel hali (satır satır apply büyük veride yavaş)
+        turkish = (filtered["Ülke"] == TR_COUNTRY) | filtered["E-posta"].astype(str).str.lower().str.endswith(".tr")
+        filtered = filtered[~turkish]
     elif f["mode"] == MODE_SELECT:
         wanted = {s.casefold() for s in f["selected"]}
         filtered = filtered[filtered["Ülke"].str.casefold().isin(wanted)]
@@ -174,15 +175,21 @@ def build_people(contacts: pd.DataFrame, f: dict) -> pd.DataFrame:
     return sort_people(filtered.drop(columns=["EID"]))
 
 
-@st.cache_data(show_spinner=False, max_entries=6)
-def cached_people(key, _contacts: pd.DataFrame, mode: str, selected: tuple, one_row: bool, keep: bool) -> pd.DataFrame:
-    """build_people sonucu; key, _contacts'ın içeriğini temsil eder (veri değişmedikçe yeniden hesaplanmaz)."""
-    return build_people(_contacts, {"mode": mode, "selected": set(selected), "one_row": one_row,
-                                    "keep_corr_only": keep})
+def people_for(slot: str, key, contacts, f: dict) -> pd.DataFrame:
+    """build_people sonucunu oturumda tek kopya olarak saklar (sekme başına bir yuva).
 
-
-def people_for(key, contacts: pd.DataFrame, f: dict) -> pd.DataFrame:
-    return cached_people(key, contacts, f["mode"], tuple(sorted(f["selected"])), f["one_row"], f["keep_corr_only"])
+    key, contacts'ın içeriğini temsil eder; contacts bir fonksiyon da olabilir, yalnız gerekince çağrılır.
+    Genel st.cache_data yerine oturum kullanılır: büyük veride her yenileme yeni bir tablo biriktirmesin.
+    """
+    memo = st.session_state.setdefault("_people_memo", {})
+    full_key = (key, f["mode"], tuple(sorted(f["selected"])), f["one_row"], f["keep_corr_only"])
+    hit = memo.get(slot)
+    if hit is not None and hit[0] == full_key:
+        return hit[1]
+    memo.pop(slot, None)  # eskisini yenisi hesaplanmadan bırak
+    people = build_people(contacts() if callable(contacts) else contacts, f)
+    memo[slot] = (full_key, people)
+    return people
 
 
 def render_people(people: pd.DataFrame, file_name: str, key: str) -> None:
@@ -239,7 +246,7 @@ def render_analyse(data, f: dict) -> None:
         st.warning("Yüklenen dosyalarda e-posta adresi bulunamadı.")
         return
 
-    people = people_for(("scopus", data["key"]), contacts, f)
+    people = people_for("scopus", data["key"], contacts, f)
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Makale", _fmt(stats["papers"]))
     m2.metric("E-postası olan makale", _fmt(stats["papers_with_email"]))
@@ -364,12 +371,15 @@ def _job_monitor(state: dict) -> None:
             if done >= 5:
                 text += f" · kalan süre ~{_duration((total - done) * elapsed / done)}"
             st.progress(done / total, text=text)
-            st.caption("Bulunan e-postalar aşağıdaki listeye her 20 saniyede bir eklenir. Sayfayı açık tutun; "
-                       "sekmeyi kapatırsanız okuma bir süre sonra durur, okunanlar kaybolmaz.")
+            # Liste hesaplaması uzun sürüyorsa (büyük veri) yenileme seyrekleşir; sayfa hiç bitmeyen
+            # yenilemelerle kilitlenmesin.
+            every = max(REFRESH_SECONDS, 4 * state.get("result_seconds", 0))
+            st.caption(f"Bulunan e-postalar aşağıdaki listeye yaklaşık {_duration(every)} arayla eklenir. Sayfayı "
+                       "açık tutun; sekmeyi kapatırsanız okuma bir süre sonra durur, okunanlar kaybolmaz.")
             if st.button("Durdur", key="stop_job"):
                 _stop_job(state)
                 st.rerun()
-            if time.monotonic() - job["refreshed"] > REFRESH_SECONDS:
+            if time.monotonic() - job["refreshed"] > every:
                 job["refreshed"] = time.monotonic()
                 st.rerun()
         else:
@@ -405,6 +415,37 @@ def _handle_uploaded_pdfs(pdfs, papers: pd.DataFrame, state: dict) -> None:
         state["results"][doi] = {"doi": doi, "status": ST_OK, "source": SOURCE_UPLOAD, "emails": emails,
                                  "note": f.name, "link": ""}
         done[f.file_id] = (f.name, doi, f"{len(emails)} e-posta")
+
+
+def _new_contacts(papers: pd.DataFrame, contacts: pd.DataFrame, results: dict, state: dict) -> pd.DataFrame:
+    """Tam metinden gelen yeni kişi satırları, artımlı: yalnız sonucu değişen makaleler yeniden işlenir.
+
+    Büyük veride (150 bin makale) tümünü her yenilemede baştan işlemek ~25 sn sürüyordu.
+    Bir makalenin satırları yalnız o makaleye ve onun sonucuna bağlı olduğu için artımlı hesap aynı sonucu verir.
+    """
+    if "paper_doi" not in state:
+        state["paper_doi"] = papers["DOI"].map(normalize_doi) if "DOI" in papers.columns else pd.Series(dtype=str)
+        state["contact_doi"] = contacts["DOI"].map(normalize_doi)
+        state["extra_done"], state["extra_rows"], state["extra_rev"] = {}, None, 0
+    done = state["extra_done"]
+    changed = {d for d, r in results.items() if done.get(d) != tuple(r["emails"])}
+    changed |= {d for d in done if d not in results}  # yeniden denemek için çıkarılanlar
+    if changed or state["extra_rows"] is None:
+        rows = fulltext_contacts(papers.loc[state["paper_doi"].isin(changed)],
+                                 {d: results[d] for d in changed if d in results},
+                                 contacts.loc[state["contact_doi"].isin(changed)])
+        old = state["extra_rows"]
+        if old is not None and len(old):
+            old = old.loc[~old["DOI"].map(normalize_doi).isin(changed)]
+            rows = pd.concat([old, rows], ignore_index=True) if len(rows) else old.reset_index(drop=True)
+        state["extra_rows"] = rows
+        for d in changed:
+            if d in results:
+                done[d] = tuple(results[d]["emails"])
+            else:
+                done.pop(d, None)
+        state["extra_rev"] += 1
+    return state["extra_rows"]
 
 
 def render_fulltext(data, f: dict) -> None:
@@ -496,8 +537,18 @@ def render_fulltext(data, f: dict) -> None:
             st.warning(f"{name}: {why}")
 
     st.subheader("Sonuç")
+    started = time.monotonic()
     results = dict(state["results"])  # yüklenen PDF'ler ve arka planda yeni bitenler dahil
-    extra = fulltext_contacts(papers, results, contacts)
+    extra = _new_contacts(papers, contacts, results, state)
+    rev = state["extra_rev"]
+    try:
+        _render_results(data, f, state, results, extra, contacts, rev)
+    finally:
+        state["result_seconds"] = time.monotonic() - started
+
+
+def _render_results(data, f: dict, state: dict, results: dict, extra: pd.DataFrame,
+                    contacts: pd.DataFrame, rev) -> None:
     if extra.empty:
         st.info("Henüz tam metinden yeni e-posta bulunmadı.")
         return
@@ -508,12 +559,11 @@ def render_fulltext(data, f: dict) -> None:
 
     only_new = st.toggle("Yalnız tam metinden gelen yeni kişileri göster", value=False,
                          help="Kapalıyken liste, 2. sekmedeki sorumlu yazarlarla birleşik gösterilir.")
-    combined = extra if only_new else pd.concat([contacts.assign(Kaynak=SOURCE_SCOPUS), extra], ignore_index=True)
     if f["mode"] == MODE_SELECT and not f["selected"]:
         st.info("Kenar çubuğundan en az bir ülke seçin.")
         return
-    signature = tuple(zip(extra["E-posta"], extra["DOI"]))
-    people = people_for(("fulltext", data["key"], only_new, signature), combined, f)
+    people = people_for("fulltext", (data["key"], only_new, rev), lambda: extra if only_new else pd.concat(
+        [contacts.assign(Kaynak=SOURCE_SCOPUS), extra], ignore_index=True), f)
     if people.empty:
         st.warning("Seçilen ölçütlere uyan kişi bulunamadı.")
         return

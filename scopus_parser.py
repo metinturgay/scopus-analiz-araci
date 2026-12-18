@@ -597,36 +597,53 @@ def deduplicate(contacts: pd.DataFrame, max_titles: int = 5) -> pd.DataFrame:
     df["_rank"] = df["Eşleşme"].map(_MATCH_RANK).fillna(len(_MATCH_RANK))
     df["_year"] = df["Yıl"].fillna(0)
     df["_paper"] = paper_key(df, title="Makale Başlığı")
-    df = df.sort_values(["_key", "_rank", "_year"], ascending=[True, True, False])
+    # Grup grup döngü yerine vektörel işlem: 150 bin satırda ~90 sn yerine birkaç saniye.
+    df = df.sort_values(["_key", "_rank", "_year"], ascending=[True, True, False], kind="mergesort")
+    best = df.drop_duplicates("_key").set_index("_key")
 
-    rows = []
-    for _, group in df.groupby("_key", sort=False):
-        best = group.iloc[0]
-        papers = group.drop_duplicates(subset=["_paper"]).sort_values("_year", ascending=False)
-        latest = papers.iloc[0]
-        titles = [f"{t} ({int(y)})" if y else t for t, y in zip(papers["Makale Başlığı"], papers["_year"]) if t]
-        author_id = best["Scopus Yazar ID"] or next((x for x in group["Scopus Yazar ID"] if x), "")
-        row = {
-            "Yazar Adı": best["Yazar Adı"],
-            "Ad": best["Ad"],
-            "Soyad": best["Soyad"],
-            "E-posta": best["E-posta"],
-            "Ülke": best["Ülke"],
-            "Kurum": best["Kurum"],
-            "Scopus Yazar ID": author_id,
-            "Scopus Profili": f"https://www.scopus.com/authid/detail.uri?authorId={author_id}" if author_id else "",
-            "Eşleşme": best["Eşleşme"],
-            "Makale Sayısı": len(papers),
-            "Son Makale Yılı": int(latest["_year"]) if latest["_year"] else None,
-            "Son Makale Başlığı": latest["Makale Başlığı"],
-            "Son Makale DOI": latest["DOI"],
-            "Makaleler": "; ".join(titles[:max_titles]) + (f"; … (+{len(titles) - max_titles})" if len(titles) > max_titles else ""),
-        }
-        if with_source:
-            row["Kaynak"] = ", ".join(dict.fromkeys(group["Kaynak"]))
-        rows.append(row)
-    out = pd.DataFrame(rows, columns=cols)
-    return sort_people(out)
+    papers = (df.drop_duplicates(["_key", "_paper"])
+                .sort_values(["_key", "_year"], ascending=[True, False], kind="mergesort"))
+    latest = papers.drop_duplicates("_key").set_index("_key").reindex(best.index)
+    count = papers.groupby("_key", sort=False).size().reindex(best.index)
+
+    title = papers["Makale Başlığı"].fillna("").astype(str)
+    year = papers["_year"].astype(int)
+    label = title.where(year == 0, title + " (" + year.astype(str) + ")")
+    labelled = papers.assign(_label=label)[title != ""]
+
+    def join_titles(items) -> str:
+        items = list(items)
+        more = f"; … (+{len(items) - max_titles})" if len(items) > max_titles else ""
+        return "; ".join(items[:max_titles]) + more
+
+    titles = labelled.groupby("_key", sort=False)["_label"].agg(join_titles).reindex(best.index).fillna("")
+
+    ids = df["Scopus Yazar ID"].fillna("").astype(str)
+    first_id = df.loc[ids != "", ["_key", "Scopus Yazar ID"]].drop_duplicates("_key").set_index("_key")["Scopus Yazar ID"]
+    author_id = best["Scopus Yazar ID"].fillna("").astype(str)
+    author_id = author_id.where(author_id != "", first_id.reindex(best.index)).fillna("")
+
+    out = pd.DataFrame({
+        "Yazar Adı": best["Yazar Adı"],
+        "Ad": best["Ad"],
+        "Soyad": best["Soyad"],
+        "E-posta": best["E-posta"],
+        "Ülke": best["Ülke"],
+        "Kurum": best["Kurum"],
+        "Scopus Yazar ID": author_id,
+        "Scopus Profili": author_id.map(
+            lambda a: f"https://www.scopus.com/authid/detail.uri?authorId={a}" if a else ""),
+        "Eşleşme": best["Eşleşme"],
+        "Makale Sayısı": count,
+        "Son Makale Yılı": [int(y) if y else None for y in latest["_year"]],
+        "Son Makale Başlığı": latest["Makale Başlığı"],
+        "Son Makale DOI": latest["DOI"],
+        "Makaleler": titles,
+    })
+    if with_source:
+        out["Kaynak"] = df.groupby("_key", sort=False)["Kaynak"].agg(
+            lambda s: ", ".join(dict.fromkeys(s))).reindex(best.index)
+    return sort_people(out.reset_index(drop=True)[cols])
 
 
 def sort_people(df: pd.DataFrame) -> pd.DataFrame:

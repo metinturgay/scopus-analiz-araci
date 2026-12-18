@@ -509,10 +509,18 @@ def fulltext_contacts(papers: pd.DataFrame, results: dict[str, dict], known: pd.
     results: {doi: process_paper sonucu}. known: extract_contacts çıktısı (Scopus e-postaları).
     """
     columns = list(known.columns) + (["Kaynak"] if "Kaynak" not in known.columns else [])
+    with_mail = {d for d, r in results.items() if r.get("emails")}
+    if not with_mail or "DOI" not in papers.columns:
+        return pd.DataFrame(columns=columns)
+    # Yalnız e-posta bulunan makaleler işlenir: büyük veride tüm makaleleri sözlüğe çevirmek
+    # her sayfa yenilemesinde yüzlerce MB ve onlarca saniye tutuyordu.
+    paper_doi = papers["DOI"].map(normalize_doi)
+    rows = papers.loc[paper_doi.isin(with_mail)].assign(_doi=paper_doi)
+    known_doi = known["DOI"].map(normalize_doi)
+    mask = known_doi.isin(with_mail)
     seen = {}
-    for doi, email in zip(known["DOI"].map(normalize_doi), known["E-posta"].str.lower()):
+    for doi, email in zip(known_doi[mask], known.loc[mask, "E-posta"].str.lower()):
         seen.setdefault(doi, set()).add(email)
-    rows = papers.assign(_doi=papers["DOI"].map(normalize_doi)) if "DOI" in papers.columns else papers.iloc[0:0]
     records = []
     for row in rows.to_dict("records"):
         res = results.get(row["_doi"])

@@ -118,10 +118,16 @@ e-postalar -> assign_owner (ad ipucu "a@x (A. Smith)", JATS yazar etiketi, kulla
   o an inen (en çok 8) makale yine biter ve sonucu kaydedilir. Sayfa 90 sn yoklamazsa (sekme kapandı)
   iş kendiliğinden durur. Kullanıcı tur sayısı girmez.
 - Buna bağlı Streamlit dersleri: etiketi değişen düğmeye sabit `key` verilir (yoksa "Okumayı başlat (52)"
-  tıklanırken sayı 49'a düşünce tıklama kaybolur). Kişi listesi `cached_people` ile önbellekte, Excel
-  `download_button(data=lambda: ...)` ile yalnız tıklanınca üretilir; 5.000 kişilik listede tekilleştirme
-  ~4 sn, Excel ~1,3 sn sürdüğü için her yenilemede yeniden yapılmaları sayfayı kilitlerdi.
-  Bu yüzden `streamlit>=1.54`.
+  tıklanırken sayı 49'a düşünce tıklama kaybolur). Excel `download_button(data=lambda: ...)` ile yalnız
+  tıklanınca üretilir; bu yüzden `streamlit>=1.54`.
+- **Büyük veri (2026-12-18 canlı çöküş):** 5 CSV / ~650 MB, 3. sekmede 48 bin makale okunurken uygulama
+  çöktü ("Oh no. Error running app"). 150 bin makale + 48 bin sonuçla yapılan benzetimde her 20 sn'lik
+  yenileme ~115 sn iş çıkarıyordu (`fulltext_contacts` tüm makaleleri baştan ~25 sn, `deduplicate` ~89 sn);
+  yenilemeler üst üste biniyor, genel `st.cache_data` her seferinde yeni tablo biriktiriyordu. Çözüm:
+  `deduplicate` vektörel (çıktı eskisiyle hücre hücre aynı, ~6 kat hızlı), yeni kişi satırları artımlı
+  (`_new_contacts`: yalnız sonucu değişen makaleler; değişiklik yoksa 0,03 sn), kişi listesi oturumda tek
+  kopya (`people_for`), yenileme aralığı liste hesap süresinin 4 katına kadar uzar, "Türkiye hariç" vektörel.
+  Kodu değiştirirken büyük veride ölçün: gerçek dosyayı DOI/EID'ye ek yaparak çoğaltmak yeterli.
 - Ölçüm (Ali Hoca dosyası, 2026-12-18): 151 DOI'nin 83'ü açık erişim; 39'u otomatik okundu, 44'ü tarayıcıya
   kaldı (bot doğrulaması 16, 403 15, robots.txt 7, bağlantı 4…); Scopus'taki ~129 e-postaya 26 yeni eklendi,
   19'u yazara bağlandı. Kazanç yayıncıya göre çok değişir (MDPI ve bazı küçük dergiler yüksek; Springer,
