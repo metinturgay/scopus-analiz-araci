@@ -208,7 +208,7 @@ class FulltextCache:
 
     # ----------------------------------------- sorgulanmış, adresi çıkmamış yazar
     def get_seen(self, kind: str, keys, now: float | None = None) -> set[str]:
-        """`kind` ("orcid", "cross") için son 30 günde sorulmuş anahtarlar."""
+        """`kind` ("orcid", "cross", "author": Scopus Yazar ID) için son 30 günde sorulmuş anahtarlar."""
         now = time.time() if now is None else now
         keys = list(dict.fromkeys(str(k) for k in keys if k))
         out: set[str] = set()

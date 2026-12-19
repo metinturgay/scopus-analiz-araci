@@ -263,6 +263,10 @@ lookup_open_access (pmid de saklanır: OpenAlex ids.pmid, yoksa NCBI idconv)
           aitse -> "Çapraz yayın: yazara bağlandı", Kaynak "Yazarın diğer açık yayını (PMC/PubMed)"
        listede başka birine ait adres verilmez; aynı adres iki yazara çıkarsa hiçbirine verilmez. Bulunanlar
        author_email'e (2 yıl), adresi çıkmayan ORCID/OpenAlex kimlikleri `seen` tablosuna (30 gün) yazılır.
+       Tüm adımlardan geçip adresi kesin çıkmayan yazar ayrıca Scopus Yazar ID'siyle (`seen` kind "author", 30 gün)
+       yazılır ve hedef listesi bunlar ÇIKARILDIKTAN SONRA sınırlanır (2026-12-19 düzeltmesi: önceden aynı CSV
+       yeniden gelince aynı 20.000 yazar seçiliyor, OpenAlex eşleştirmesi boşa tekrarlanıyordu). Sonucu eksik kalan
+       yazar (OpenAlex partisi düştü, ORCID sınırı/durma, kırpık yayın listesi) yazılmaz. Postada atlanan sayı yazar.
 ```
 
 - **Eski engel kaydı (`usable_cached`):** önbellekten gelen 30 günlük ST_BLOCKED kaydı, oa bilgisinde artık

@@ -787,7 +787,10 @@ def _render_author_search(papers: pd.DataFrame, f: dict, state: dict, extra: pd.
     st.subheader("4 · Yazar odaklı arama")
     done = state.get("enriched_stats")
     if done:
-        st.caption(f"Aranan hedef yazar: {_fmt(done['hedef'])}; ORCID'den bulunan: {_fmt(done['orcid'])}; diğer açık "
+        st.caption(f"Aranan hedef yazar: {_fmt(done['hedef'])}"
+                   + (f" (son 30 günde aranıp bulunamayan {_fmt(done['atlanan'])} yazar atlandı)"
+                      if done.get("atlanan") else "")
+                   + f"; ORCID'den bulunan: {_fmt(done['orcid'])}; diğer açık "
                    f"yayınlarından bulunan: {_fmt(done['cross'])}." + (f" {done['not']}" if done["not"] else ""))
     if _job_active(state.get("job")):
         st.caption("Okuma bitince e-postası hâlâ bilinmeyen yazarları ORCID'den ve diğer açık yayınlarından "

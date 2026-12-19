@@ -151,7 +151,8 @@ def test_enrich_finds_orcid_and_other_paper_addresses():
     assert got.loc["anna.bianchi@unipd.it", "Ülke"] == "Italy"                 # bu makaledeki kurumundan
     assert "luca.verdi@uniroma1.it" not in got.index and "cdemir@uni.edu.tr" not in got.index
     assert set(stats.pop("sure")) == {"Yazar eşleştirme (OpenAlex)", "ORCID", "Yazarın diğer yayınları"}
-    assert stats == {"hedef": 4, "orcid": 1, "cross": 1, "not": ""}
+    assert stats == {"hedef": 4, "atlanan": 0, "orcid": 1, "cross": 1, "not": ""}
+    assert cache.marked["author"] == {"8", "9"}       # Smith (eşleşmedi) ve Kaya (adres yok): 30 gün atlanır
     assert cache.saved == {"5": "jin.park@snu.ac.kr", "7": "anna.bianchi@unipd.it"}
     assert cache.marked["cross"] == {"A7"} and cache.marked.get("orcid", set()) == set()
     assert not any("0000-0001-0000-0001" in c for c in net.calls)              # belirsiz Smith'in ORCID'i sorulmadı
@@ -267,6 +268,30 @@ def test_cross_step_stops_cleanly_between_pmc_batches():
     except Stop:
         pass
     assert len(calls) == 2
+
+
+def test_exhausted_authors_are_skipped_before_the_limit():
+    """Aynı CSV yeniden gelince sınır, son 30 günde aranıp bulunamayanlara değil sıradaki yazarlara harcanır."""
+    cache = FakeCache(seen={"author": {"7", "9"}})
+    net = FakeNet()
+    rows, stats = ae.enrich_authors(PAPERS, WORLD, KNOWN, _contacts(), net, cache, limit=1)
+    assert stats["atlanan"] == 2 and stats["hedef"] == 1               # sınır atlananlardan SONRA uygulanır
+    assert set(rows["E-posta"]) == {"jin.park@snu.ac.kr"}               # 7 ve 9 değil, sıradaki Park soruldu
+    assert not any("10.1000/p2" in c or "10.1000/p4" in c for c in net.calls)
+
+
+def test_incomplete_authors_are_not_marked_exhausted():
+    class FailingNet(FakeNet):
+        def get_json(self, url, headers=None, timeout=60):
+            if "filter=doi:" in urllib.parse.unquote(url):
+                raise OSError("OpenAlex partisi düştü")
+            return super().get_json(url, headers, timeout)
+    cache = FakeCache()
+    ae.enrich_authors(PAPERS, WORLD, KNOWN, _contacts(), FailingNet(), cache)
+    assert cache.marked.get("author", set()) == set()                  # eşleştirme yapılamadı: kesin sonuç yok
+    cache = FakeCache()
+    ae.enrich_authors(PAPERS, WORLD, KNOWN, _contacts(), FakeNet(orcid_error=429), cache)
+    assert "5" not in cache.marked["author"]                           # ORCID'i sorulamayan Park işaretlenmez
 
 
 if __name__ == "__main__":

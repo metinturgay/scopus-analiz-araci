@@ -151,6 +151,8 @@ def link_openalex(targets: list[dict], net: Net = REAL_NET, check=None, progress
     dois = [d for d in want if "," not in d and "|" not in d]
     limiter = RateLimiter(1 / OPENALEX_RATE)
     found: dict[str, dict] = {t["id"]: {"oa": set(), "orcid": set()} for t in targets}
+    for t in targets:
+        t["link_failed"] = False
     for i in range(0, len(dois), OPENALEX_BATCH):
         if check:
             check()
@@ -158,7 +160,10 @@ def link_openalex(targets: list[dict], net: Net = REAL_NET, check=None, progress
         limiter.wait()
         try:
             works = _openalex_batch_select(part, net.get_json, "doi,authorships")
-        except Exception:  # noqa: BLE001 - bir parti düşerse o yazarlar bu adımda eşlenmez
+        except Exception:  # noqa: BLE001 - bir parti düşerse o yazarlar bu adımda eşlenmez (sonuçları eksik sayılır)
+            for d in part:
+                for t in want.get(d, []):
+                    t["link_failed"] = True
             continue
         for w in works:
             doi = normalize_doi(w.get("doi"))
@@ -341,10 +346,15 @@ def enrich_authors(papers: pd.DataFrame, f: dict, known_ids, contacts: pd.DataFr
     """Hedef yazarların adreslerini ORCID'den ve diğer açık yayınlarından bulur.
 
     contacts: işte şimdiye kadar bulunan tüm satırlar (Scopus + önceki katmanlar); bu adresler başka bir yazara
-    yeniden verilmez. Dönüş: (yeni kişi satırları, istatistik: hedef, orcid, cross, not).
-    progress(metin) ve check() (durdurma) isteğe bağlı."""
+    yeniden verilmez. Dönüş: (yeni kişi satırları, istatistik: hedef, atlanan, orcid, cross, not, sure).
+    progress(metin) ve check() (durdurma) isteğe bağlı.
+
+    Son 30 günde tüm adımlardan geçip adresi çıkmayan yazarlar (cache.seen "author", Scopus Yazar ID) hedef
+    listesine alınmaz: aynı CSV yeniden gelince sınır (limit) sıradaki yazarlara kullanılır, OpenAlex eşleştirmesi
+    boşa tekrarlanmaz. Sonucu eksik kalan yazar (istek düştü, ORCID sınırı ya da durma, kırpık yayın listesi)
+    bu kayda yazılmaz."""
     say = progress or (lambda text: None)
-    stats = {"hedef": 0, "orcid": 0, "cross": 0, "not": "", "sure": {}}
+    stats = {"hedef": 0, "atlanan": 0, "orcid": 0, "cross": 0, "not": "", "sure": {}}
     clock = time.monotonic()
 
     def lap(name):  # alt adım süresi (sn): sonuç postasında "Adım süreleri" satırı için
@@ -352,7 +362,12 @@ def enrich_authors(papers: pd.DataFrame, f: dict, known_ids, contacts: pd.DataFr
         now = time.monotonic()
         stats["sure"][name] = now - clock
         clock = now
-    targets = target_authors(papers, f, known_ids, limit)
+    targets = target_authors(papers, f, known_ids, None)
+    if cache is not None and targets:
+        skip = cache.get_seen("author", [t["id"] for t in targets])
+        stats["atlanan"] = len(skip)
+        targets = [t for t in targets if t["id"] not in skip]
+    targets = targets[:limit]
     stats["hedef"] = len(targets)
     if not targets:
         return previous_author_contacts(papers, {}, contacts), stats
@@ -376,6 +391,12 @@ def enrich_authors(papers: pd.DataFrame, f: dict, known_ids, contacts: pd.DataFr
         rest, exclude, net, seen_cross, taken, check,
         lambda d, t: say(f"Yazarın diğer yayınları: {d:,}/{t:,} yazar".replace(",", ".")))
     lap("Yazarın diğer yayınları")
+    orcid_done = set(orcid_empty) | seen_orcid
+    cross_done = set(cross_empty) | seen_cross
+    exhausted = [t["id"] for t in targets  # her adımda sorulup adresi kesin çıkmayan yazarlar: 30 gün atlanır
+                 if t["id"] not in orcid_found and t["id"] not in cross_found and not t.get("link_failed")
+                 and (not t.get("orcid") or t["orcid"] in orcid_done)
+                 and (not t.get("oa_id") or t["oa_id"] in cross_done)]
 
     emails = list(orcid_found.values()) + list(cross_found.values())
     dup = {e for e in emails if emails.count(e) > 1}  # aynı adres iki kişiye çıktıysa hiçbirine verilmez
@@ -389,6 +410,7 @@ def enrich_authors(papers: pd.DataFrame, f: dict, known_ids, contacts: pd.DataFr
             cache.put_author_emails({a: v[0] for a, v in found.items()})
             cache.put_seen("orcid", orcid_empty)
             cache.put_seen("cross", cross_empty)
+            cache.put_seen("author", exhausted)
         except Exception:  # noqa: BLE001 - önbellek yazılamazsa sonuç yine döner
             pass
     return previous_author_contacts(papers, found, contacts), stats

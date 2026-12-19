@@ -346,8 +346,11 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env",
             for name, secs in stats.get("sure", {}).items():
                 clock.add(name, secs)
             known.update({str(i): "" for i in enriched.get("Scopus Yazar ID", pd.Series(dtype=str)) if i})
-            lines.append(f"Yazar odaklı arama: e-postası bilinmeyen hedef yazar {_fmt(stats['hedef'])}; ORCID'den "
-                         f"bulunan {_fmt(stats['orcid'])}, diğer açık yayınlarından bulunan {_fmt(stats['cross'])}")
+            lines.append(f"Yazar odaklı arama: e-postası bilinmeyen hedef yazar {_fmt(stats['hedef'])}"
+                         + (f" (son 30 günde aranıp bulunamayan {_fmt(stats['atlanan'])} yazar atlandı)"
+                            if stats.get("atlanan") else "")
+                         + f"; ORCID'den bulunan {_fmt(stats['orcid'])}, diğer açık yayınlarından bulunan "
+                         f"{_fmt(stats['cross'])}")
             notes += [stats["not"]] if stats["not"] else []
         n_fulltext_new = extra["E-posta"].str.lower().nunique()  # yalnız tam metin katmanları (ORCID vb. hariç)
         extra = pd.concat([x for x in (extra, enriched) if len(x)] or [extra], ignore_index=True)
