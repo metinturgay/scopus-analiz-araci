@@ -150,6 +150,7 @@ def test_enrich_finds_orcid_and_other_paper_addresses():
     assert got.loc["anna.bianchi@unipd.it", "Kaynak"] == SOURCE_CROSS
     assert got.loc["anna.bianchi@unipd.it", "Ülke"] == "Italy"                 # bu makaledeki kurumundan
     assert "luca.verdi@uniroma1.it" not in got.index and "cdemir@uni.edu.tr" not in got.index
+    assert set(stats.pop("sure")) == {"Yazar eşleştirme (OpenAlex)", "ORCID", "Yazarın diğer yayınları"}
     assert stats == {"hedef": 4, "orcid": 1, "cross": 1, "not": ""}
     assert cache.saved == {"5": "jin.park@snu.ac.kr", "7": "anna.bianchi@unipd.it"}
     assert cache.marked["cross"] == {"A7"} and cache.marked.get("orcid", set()) == set()

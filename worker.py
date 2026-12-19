@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from email.parser import BytesParser
@@ -96,9 +97,49 @@ def _read_inputs(job_dir: Path) -> tuple[pd.DataFrame, int, list[str]]:
     return papers, dropped, problems
 
 
+class StepClock:
+    """Adım süreleri (sn). Yeniden başlatmalar arasında iş klasöründeki timings.json'da toplanır: yarıda kalan
+    adımın harcadığı süre de sayılır. Her adımın sonu günlüğe yazılır (e-posta adresi yok)."""
+
+    def __init__(self, job_dir: Path | None = None):
+        self.path = job_dir / "timings.json" if job_dir else None
+        self.job = job_dir.name if job_dir else ""
+        self.done: dict[str, float] = (read_json(self.path, {}) if self.path else {}) or {}
+
+    def add(self, name: str, seconds: float) -> None:
+        self.done[name] = self.done.get(name, 0.0) + seconds
+        if self.path:
+            try:
+                write_json(self.path, self.done)
+            except OSError:
+                pass
+        if self.job:
+            log.info("iş %s: %s adımı %d sn", self.job, name, round(seconds))
+
+    @contextmanager
+    def step(self, name: str):
+        t = time.monotonic()
+        try:
+            yield
+        finally:
+            self.add(name, time.monotonic() - t)
+
+    def text(self) -> str:
+        return "; ".join(f"{k} {_duration(v)}" for k, v in self.done.items() if v >= 0.5)
+
+
+def _duration(seconds: float) -> str:
+    """"45 sn", "12 dk", "3 sa 4 dk"."""
+    seconds = round(seconds)
+    if seconds < 60:
+        return f"{seconds} sn"
+    minutes = round(seconds / 60)
+    return f"{minutes} dk" if minutes < 60 else f"{minutes // 60} sa {minutes % 60} dk"
+
+
 def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_open_access,
                    progress=lambda text: None, cache=None, dois=None, known_ids=None, net=None,
-                   notes: list | None = None) -> tuple[dict, dict]:
+                   notes: list | None = None, clock: StepClock | None = None) -> tuple[dict, dict]:
     """Açık erişim sorgusu (+ net verilirse PubMed üstverisi ve Springer) + tam metin okuma; ara sonuçlar diske
     yazılır, yeniden başlayınca sürer.
 
@@ -106,6 +147,7 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
     kimlikleri (okuma sırası için). notes: katmanların kullanıcıya notları buraya eklenir."""
     if dois is None:
         dois = list(dict.fromkeys(d for d in papers["DOI"].map(normalize_doi) if d)) if "DOI" in papers.columns else []
+    clock = clock or StepClock()
     oa = read_json(job_dir / "oa.json")
     if oa is None:
         progress(f"Açık erişim sorgusu ({_fmt(len(dois))} DOI)")
@@ -113,9 +155,15 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
             check_stop()  # OpenAlex partileri arasında: biten 2.000'lik parçalar önbellekte kalır
             pct = 100 * done // max(1, total)
             progress(f"Açık erişim sorgusu: {_fmt(done)}/{_fmt(total)} DOI (%{pct}, {label})")
-        oa = cached_lookup(dois, lookup, cache, progress=oa_progress)
+        with clock.step("Açık erişim sorgusu"):
+            oa = cached_lookup(dois, lookup, cache, progress=oa_progress)
         if net is not None:  # kapalı makaleler dahil PubMed üstverisi; anahtar varsa Springer XML
-            layer_notes = add_oa_layers(oa, net, cache, progress=oa_progress, check=check_stop)
+            sub: dict[str, float] = {}
+            try:
+                layer_notes = add_oa_layers(oa, net, cache, progress=oa_progress, check=check_stop, timings=sub)
+            finally:
+                for name, secs in sub.items():
+                    clock.add(name, secs)
             if notes is not None:
                 notes.extend(layer_notes)
         write_json(job_dir / "oa.json", oa)
@@ -152,14 +200,16 @@ def read_fulltexts(job_dir: Path, papers: pd.DataFrame, fetcher, lookup=lookup_o
             pool.shutdown(wait=not _stop.is_set(), cancel_futures=True)
 
     pending = [d for d in dois if needs_reading(oa.get(d)) and d not in results]
-    run(prioritize(pending, oa, paper_scores(papers, normalize_doi, known_ids)), "Tam metin")
+    with clock.step("Tam metin okuma"):
+        run(prioritize(pending, oa, paper_scores(papers, normalize_doi, known_ids)), "Tam metin")
     retry = [d for d, r in results.items() if r["status"] == ST_BLOCKED and reason_kind(r["note"]) in RETRYABLE
              and not r.get("retried")]
     for d in retry:  # geçici hatalar bir kez daha denenir
         results.pop(d)
     if retry and hasattr(fetcher, "reset_give_up"):  # ilk turdaki geçici hatalar siteyi bıraktırmış olabilir
         fetcher.reset_give_up()
-    run(retry, "Yeniden deneme")
+    with clock.step("Yeniden deneme"):
+        run(retry, "Yeniden deneme")
     for d in retry:
         results[d]["retried"] = True
     write_json(job_dir / "results.json", results)
@@ -226,9 +276,9 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env",
 
     net: resmî API katmanlarının ağı (PubMed üstverisi, Springer, CORE, ORCID, yazarın diğer yayınları).
     "auto": gerçek açık erişim sorgusuyla gerçek ağ; sahte `lookup` verilen testlerde katmanlar kapalı (None)."""
-    started = time.monotonic()
     net = (REAL_NET if lookup is lookup_open_access else None) if net == "auto" else net
     meta = read_json(job_dir / "meta.json")
+    clock = StepClock(job_dir)
     f = dict(meta["filters"], selected=set(meta["filters"]["selected"]))
     def progress(text: str) -> None:
         check_stop()
@@ -267,15 +317,17 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env",
                              "okumaya gönderilmedi (" + "; ".join(f"{k}: {_fmt(v)}" for k, v in skipped.items())
                              + ")")
         notes: list[str] = []
-        oa, results = read_fulltexts(job_dir, papers, fetcher, lookup, progress, cache, todo, known_ids, net, notes)
+        oa, results = read_fulltexts(job_dir, papers, fetcher, lookup, progress, cache, todo, known_ids, net, notes,
+                                     clock)
         dropped_hosts = getattr(fetcher, "given_up_hosts", dict)()
         if net is not None:  # CORE: otomatik okunamayan açık makaleler (yalnız hedef yazarı olanlar, kota için)
             blocked_now = {d for d, r in results.items() if r["status"] == ST_BLOCKED}
             if blocked_now:
                 subset = papers.loc[papers["DOI"].map(normalize_doi).isin(blocked_now)]
                 core_todo = eligible_dois(subset, f, normalize_doi, known_ids)[0]
-                changed, note = apply_core(results, core_todo, net, check=check_stop, progress=lambda d, t: progress(
-                    f"CORE tam metni: {_fmt(d)}/{_fmt(t)} makale"))
+                with clock.step("CORE"):
+                    changed, note = apply_core(results, core_todo, net, check=check_stop, progress=lambda d, t:
+                                               progress(f"CORE tam metni: {_fmt(d)}/{_fmt(t)} makale"))
                 notes += [note] if note else []
                 if changed:
                     if cache is not None:
@@ -291,10 +343,13 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env",
             progress("Yazar odaklı arama (ORCID, yazarın diğer açık yayınları)")
             so_far = pd.concat([x for x in (listed, extra) if len(x)] or [listed], ignore_index=True)
             enriched, stats = enrich_authors(papers, f, frozenset(known), so_far, net, cache, progress, check_stop)
+            for name, secs in stats.get("sure", {}).items():
+                clock.add(name, secs)
             known.update({str(i): "" for i in enriched.get("Scopus Yazar ID", pd.Series(dtype=str)) if i})
             lines.append(f"Yazar odaklı arama: e-postası bilinmeyen hedef yazar {_fmt(stats['hedef'])}; ORCID'den "
                          f"bulunan {_fmt(stats['orcid'])}, diğer açık yayınlarından bulunan {_fmt(stats['cross'])}")
             notes += [stats["not"]] if stats["not"] else []
+        n_fulltext_new = extra["E-posta"].str.lower().nunique()  # yalnız tam metin katmanları (ORCID vb. hariç)
         extra = pd.concat([x for x in (extra, enriched) if len(x)] or [extra], ignore_index=True)
         combined = pd.concat([x for x in (contacts.assign(Kaynak=SOURCE_SCOPUS), previous, extra) if len(x)]
                              or [contacts.assign(Kaynak=SOURCE_SCOPUS)], ignore_index=True)
@@ -311,7 +366,10 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env",
         if n_closed_meta:
             lines.append(f"Kapalı erişimli makalenin PubMed üstverisinden adres alındı (makale indirilmedi): "
                          f"{_fmt(n_closed_meta)}")
-        lines.append(f"Tam metinden gelen yeni e-posta: {_fmt(extra['E-posta'].str.lower().nunique())}")
+        lines.append(f"Tam metinden gelen yeni e-posta: {_fmt(n_fulltext_new)}")
+        if len(enriched):
+            lines.append("Toplam yeni e-posta (tam metin + ORCID + yazarın diğer yayınları): "
+                         f"{_fmt(extra['E-posta'].str.lower().nunique())}")
         breakdown = source_breakdown(pd.concat([x for x in (previous, extra) if len(x)] or [extra],
                                                ignore_index=True))
         if breakdown:
@@ -345,10 +403,16 @@ def run_job(job_dir: Path, fetcher=None, lookup=lookup_open_access, cache="env",
             "Ek çok büyük olduğu için 'Makaleler' sütunu ve 'Okunamayan Makaleler' sayfası çıkarıldı."
     lines.append(f"Listelenen kişi: {_fmt(len(people))} ({_filters_text(f)})")
 
-    minutes = max(1, round((time.monotonic() - started) / 60))
+    if clock.text():
+        lines.append("Adım süreleri: " + clock.text())
+    try:  # gönderimden bu yana geçen süre (sıra beklemesi ve sunucu yeniden başlatmaları dahil)
+        elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(meta["created"])).total_seconds()
+    except (KeyError, ValueError, TypeError):
+        elapsed = 0
     body = ["Merhaba,", "",
             f"Uluslararası Partner Bulucu'ya {meta['created'][:16].replace('T', ' ')} (UTC) tarihinde "
-            f"gönderdiğiniz analiz tamamlandı ({minutes} dk). Sonuç ekteki Excel dosyasındadır.", "",
+            f"gönderdiğiniz analiz tamamlandı (gönderimden bu yana {_duration(max(60, elapsed))}). "
+            "Sonuç ekteki Excel dosyasındadır.", "",
             *[f"- {x}" for x in lines]]
     if problems:
         body += ["", "Okunamayan dosyalar:", *[f"- {p}" for p in problems]]

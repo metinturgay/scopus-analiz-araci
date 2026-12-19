@@ -275,6 +275,13 @@ lookup_open_access (pmid de saklanır: OpenAlex ids.pmid, yoksa NCBI idconv)
 - Kaynak sütunu artık katmanı gösterir: "PubMed Central XML", "PubMed üstverisi", "Springer OpenAccess XML",
   "CORE tam metni"; PDF/dergi sayfası yine "Makale tam metni". İki çapraz eşleşme `TRUSTED_MATCHES` içindedir
   (yazar kimliği haritasına girer) ama `_MATCH_RANK`'te Scopus satırlarından ve tam metin eşleşmesinden sonra gelir.
+- **Adım süreleri (`StepClock`):** işçi her adımın süresini (açık erişim sorgusu, PubMed üstverisi, Springer, tam
+  metin okuma, yeniden deneme, CORE, yazar eşleştirme, ORCID, yazarın diğer yayınları) iş klasöründeki
+  `timings.json`'da yeniden başlatmalar boyunca toplar, `logs/worker.log`'a "iş X: ORCID adımı N sn" diye yazar ve
+  postada "Adım süreleri" satırı verir. Postadaki toplam süre **gönderimden bu yana** (sıra ve yeniden başlatmalar
+  dahil); önceden son yeniden başlatmadan sonrasını sayıyordu (5 CSV'lik işte "119 dk" yazdı, gerçek ~3 sa 4 dk).
+  "Tam metinden gelen yeni e-posta" yalnız tam metin katmanlarıdır; yazar odaklı arama çalıştıysa ayrıca "Toplam
+  yeni e-posta" satırı yazılır (önceden ORCID/diğer yayınlar "tam metin" sayısına karışıyordu).
 - Sonuç postası: kaynak başına yeni adres sayısı ("Kaynaklara göre yeni e-posta", bir adres ilk geldiği kaynağa),
   kapalı makalelerin PubMed'den adres veren sayısı, yazar odaklı arama özeti, Springer/CORE/ORCID durma notları.
 - **Okunamayan Makaleler** (Excel ve 3. sekme) tüm katmanlardan sonra güncel yazar kimlikleriyle süzülür: hedef

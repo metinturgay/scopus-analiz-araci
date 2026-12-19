@@ -582,6 +582,51 @@ def test_old_blocked_cache_entry_does_not_hide_new_springer_addresses():
         shutil.rmtree(root)
 
 
+def test_duration_text_and_step_clock_survive_restart():
+    assert [worker._duration(x) for x in (12, 59.6, 600, 3 * 3600 + 4 * 60 + 10)] == ["12 sn", "1 dk", "10 dk", "3 sa 4 dk"]
+    root = _new_root()
+    try:
+        clock = worker.StepClock(root)
+        clock.add("Tam metin okuma", 1200)
+        try:
+            with clock.step("ORCID"):
+                raise worker.Stopping()             # SIGTERM: yarıda kalan adımın süresi de yazılır
+        except worker.Stopping:
+            pass
+        again = worker.StepClock(root)              # yeniden başlayan süreç
+        again.add("Tam metin okuma", 600)
+        assert again.done["Tam metin okuma"] == 1800 and "ORCID" in again.done
+        assert again.text().startswith("Tam metin okuma 30 dk")
+    finally:
+        shutil.rmtree(root)
+
+
+def test_mail_states_time_since_submission_and_step_durations():
+    from datetime import datetime, timedelta, timezone
+    root = _new_root()
+    try:
+        meta = _job(root)
+        created = (datetime.now(timezone.utc) - timedelta(hours=3, minutes=4)).isoformat(timespec="seconds")
+        write_json(root / meta["id"] / "meta.json", {**read_json(root / meta["id"] / "meta.json"), "created": created})
+        write_json(root / meta["id"] / "timings.json", {"Açık erişim sorgusu": 120, "Tam metin okuma": 3000})  # önceki çalışma
+        outbox = Outbox()
+        assert worker.process(root / meta["id"], fetcher=FakeFetcher(), lookup=lambda d, **k: OA,
+                              sender=outbox) == "done"
+        body = outbox[0].get_body(("plain",)).get_content()
+        assert "(gönderimden bu yana 3 sa 4 dk)" in body
+        assert "Adım süreleri: Açık erişim sorgusu 2 dk; Tam metin okuma 50 dk" in body   # yeniden başlatmadan önceki
+        assert "Toplam yeni e-posta" not in body            # yazar odaklı arama satırı yoksa ayrı toplam yok
+    finally:
+        shutil.rmtree(root)
+    root = _new_root()
+    try:  # kısa işte boş "Adım süreleri:" satırı yazılmaz
+        meta, outbox = _job(root), Outbox()
+        worker.process(root / meta["id"], fetcher=FakeFetcher(), lookup=lambda d, **k: OA, sender=outbox)
+        assert "Adım süreleri" not in outbox[0].get_body(("plain",)).get_content()
+    finally:
+        shutil.rmtree(root)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):

@@ -367,13 +367,21 @@ def apply_core(results: dict[str, dict], dois, net: Net = REAL_NET, key: str | N
 # Açık erişim bilgisine eklenen katmanlar (işçi ve 3. sekme ortak)
 # --------------------------------------------------------------------------- #
 
-def add_oa_layers(oa: dict[str, dict], net: Net = REAL_NET, cache=None, progress=None, check=None) -> list[str]:
+def add_oa_layers(oa: dict[str, dict], net: Net = REAL_NET, cache=None, progress=None, check=None,
+                  timings: dict | None = None) -> list[str]:
     """Açık erişim sorgusundan sonra: PubMed üstverisi (+ eski kayıtların PMID'i) ve anahtar varsa Springer.
-    Değişen kayıtlar önbelleğe yeniden yazılır. progress(done, total, etiket). Dönüş: kullanıcıya notlar."""
+    Değişen kayıtlar önbelleğe yeniden yazılır. progress(done, total, etiket). timings verilirse adım süreleri
+    (sn) "PubMed üstverisi" ve "Springer" adlarıyla eklenir. Dönüş: kullanıcıya notlar."""
     def step(label):
         return (lambda d, t: progress(d, t, label)) if progress else None
+    t0 = time.monotonic()
     changed = add_pubmed_emails(oa, net, progress=step("PubMed üstverisi"), check=check)
+    t1 = time.monotonic()
     springer, note = add_springer_emails(oa, net, check=check, progress=step("Springer"))
+    if timings is not None:
+        timings["PubMed üstverisi"] = timings.get("PubMed üstverisi", 0) + t1 - t0
+        if springer_key():
+            timings["Springer"] = timings.get("Springer", 0) + time.monotonic() - t1
     changed |= springer
     if cache is not None and changed:
         try:

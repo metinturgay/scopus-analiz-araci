@@ -344,7 +344,14 @@ def enrich_authors(papers: pd.DataFrame, f: dict, known_ids, contacts: pd.DataFr
     yeniden verilmez. Dönüş: (yeni kişi satırları, istatistik: hedef, orcid, cross, not).
     progress(metin) ve check() (durdurma) isteğe bağlı."""
     say = progress or (lambda text: None)
-    stats = {"hedef": 0, "orcid": 0, "cross": 0, "not": ""}
+    stats = {"hedef": 0, "orcid": 0, "cross": 0, "not": "", "sure": {}}
+    clock = time.monotonic()
+
+    def lap(name):  # alt adım süresi (sn): sonuç postasında "Adım süreleri" satırı için
+        nonlocal clock
+        now = time.monotonic()
+        stats["sure"][name] = now - clock
+        clock = now
     targets = target_authors(papers, f, known_ids, limit)
     stats["hedef"] = len(targets)
     if not targets:
@@ -352,11 +359,13 @@ def enrich_authors(papers: pd.DataFrame, f: dict, known_ids, contacts: pd.DataFr
     say(f"Yazar eşleştirme (OpenAlex): {len(targets):,} hedef yazar".replace(",", "."))
     link_openalex(targets, net, check,
                   lambda d, t: say(f"Yazar eşleştirme (OpenAlex): {d:,}/{t:,} makale".replace(",", ".")))
+    lap("Yazar eşleştirme (OpenAlex)")
     taken = set(contacts["E-posta"].astype(str).str.lower()) if len(contacts) else set()
 
     seen_orcid = cache.get_seen("orcid", [t["orcid"] for t in targets if t.get("orcid")]) if cache else set()
     orcid_found, orcid_empty, note = orcid_step(
         targets, net, seen_orcid, check, lambda d, t: say(f"ORCID: {d:,}/{t:,} profil".replace(",", ".")))
+    lap("ORCID")
     orcid_found = {a: e for a, e in orcid_found.items() if e not in taken}
     taken |= set(orcid_found.values())
 
@@ -366,6 +375,7 @@ def enrich_authors(papers: pd.DataFrame, f: dict, known_ids, contacts: pd.DataFr
     cross_found, cross_empty = cross_step(
         rest, exclude, net, seen_cross, taken, check,
         lambda d, t: say(f"Yazarın diğer yayınları: {d:,}/{t:,} yazar".replace(",", ".")))
+    lap("Yazarın diğer yayınları")
 
     emails = list(orcid_found.values()) + list(cross_found.values())
     dup = {e for e in emails if emails.count(e) > 1}  # aynı adres iki kişiye çıktıysa hiçbirine verilmez
